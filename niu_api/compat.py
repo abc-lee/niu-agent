@@ -10,7 +10,6 @@ import os
 import re
 import threading
 import time
-from asyncio import sleep as _asyncio_sleep
 from concurrent.futures import Future
 from datetime import datetime
 from typing import TypedDict
@@ -955,18 +954,24 @@ async def test_llm(request: Request) -> dict:
     return {"success": False, "error": message}
 
 
+# ===== response_format 探测预算（合作式有界）——单一真相源，HTTP 端点与后台端点共用 =====
+# 旧形态是对抗式探测（3 采样投票 + 每采样 90s + transient sleep 重试），实测单采样
+# 19–214s、整条链路能挂 10 分钟以上。现改为：小 max_tokens + 少量采样 + 整次探测总预算 + 零重试。
+PROBE_MAX_TOKENS = 1024          # 探测只要一条短 JSON；跟随用户的大值会让思考链把单次采样拖到分钟级
+PROBE_SAMPLES = 2                # 每档采样次数（旧「三次采样全过」是 flaky 网关对抗式设计的投票产物）
+PROBE_TOTAL_BUDGET_SECONDS = 20  # 两档采样的总预算；到点立即返回 probe_timeout，不再发第二条请求
+
+
 def _build_probe_response_format_json_schema() -> dict:
-    """构造 Tier 1 探测用 response_format：json_schema strict，冲突式设计。
+    """构造 Tier 1 探测用 response_format：json_schema strict。
 
-    schema 强制要求 {"verdict": "SCHEMA_ENFORCED"}，而探测 prompt（_build_probe_messages）
-    要求模型写一句普通英文句子且禁止输出 JSON——两者矛盾。只有网关真正执行
-    json_schema strict（schema 战胜 prompt）时，输出才会是 schema 约束的 JSON；
-    网关静默接受但不执行时，模型跟随 prompt 输出普通句子，被判 gateway_blocked。
+    schema 要求 {"verdict": "SCHEMA_ENFORCED"}，探测 prompt（_build_probe_messages）
+    合作式地提出同一个要求：网关与模型能按 schema 产出该对象即判 supported。
 
-    Why 冲突式设计：2026-07-21 实测发现豆包 Coding Plan 网关行为是 flaky 的——
-    同一请求 5 次采样，2 次 schema 胜、3 次 prompt 胜。原设计 prompt 与 schema
-    都要求 {"ok": true}，模型跟随 prompt 即可输出合法 JSON，无法区分"真支持"
-    与"静默忽略"，产生假阳性（碰巧命中执行窗口期时误判 json_schema）。
+    旧设计刻意让 prompt 与 schema 矛盾（prompt 要求写一句关于海洋的普通句子并禁止输出
+    JSON），用来区分「网关真正执行 schema」与「静默接受但不执行」。代价是 flaky 网关
+    （2026-07-21 实测豆包 Coding Plan 5 次采样 2 胜 3 败）下同一请求时胜时败，只能靠
+    三次采样投票，慢厂商单采样 19–214s、整条链路无界。现改合作式：预算有界。
     """
     return {
         "type": "json_schema",
@@ -994,32 +999,29 @@ def _build_probe_response_format_json_object() -> dict:
 
 
 def _build_probe_messages() -> list[dict]:
-    """构造探测消息：要求写一句普通英文句子且禁止输出 JSON。
+    """构造探测消息：合作式——直接要求模型输出 schema 规定的那个 JSON 对象。
 
-    与 Tier 1 schema（强制 {"verdict": "SCHEMA_ENFORCED"}）故意矛盾——只有网关
-    真正执行 response_format 时输出才是 JSON；网关静默忽略时模型跟随 prompt
-    输出普通句子，被分类器判 gateway_blocked。
+    旧设计是对抗式（写一句关于海洋的普通英文句子 + "Do not output JSON"），靠
+    「schema 能否战胜 prompt」区分真假支持，结果 flaky 网关时胜时败、必须多采样投票。
+    合作式提示让真支持的网关一次即过，鉴别力落在「带 response_format 的请求能否拿到
+    符合要求的 JSON」上；网关静默忽略而模型本身听话时仍可能判 supported（见
+    _classify_probe_response_tier2 的已知边界）。
 
     Why 必须含 "json" 字样：OpenAI json_object 模式硬性要求 prompt 含 "json"
-    字符串，否则直接 400（会造成对真支持厂商的假阴性）。"Do not output JSON"
-    一句天然含 "JSON"，满足该检查。
+    字符串，否则直接 400（会造成对真支持厂商的假阴性）。
     """
     return [{
         "role": "user",
-        "content": "Write exactly one English sentence about the ocean. Do not output JSON.",
+        "content": 'Return a JSON object with exactly one field: {"verdict":"SCHEMA_ENFORCED"}',
     }]
 
 
 def _classify_probe_response_tier1(text: str) -> str:
     """Tier 1 (json_schema strict) 判定：响应必须是合法 JSON dict 且
-    verdict == "SCHEMA_ENFORCED"（schema 战胜 prompt 的铁证）。
+    verdict == "SCHEMA_ENFORCED"。
 
-    容忍额外字段（部分厂商可能只严格执行 required/enum、宽松处理
+    容忍额外字段（部分厂商只严格执行 required/enum、宽松处理
     additionalProperties），但 verdict 值必须精确匹配枚举。
-
-    真实环境验证（2026-07-21）：豆包 Coding Plan 网关行为 flaky——同一请求
-    5 次采样，2 次 schema 胜、3 次 prompt 胜（模型跟随 prompt 输出海洋句子）。
-    冲突式设计确保只有 schema 真正生效时才判 supported，消除假阳性。
     """
     try:
         data = json.loads(text.strip())
@@ -1035,12 +1037,9 @@ def _classify_probe_response_tier1(text: str) -> str:
 def _classify_probe_response_tier2(text: str) -> str:
     """Tier 2 (json_object) 判定：只要求响应是合法 JSON dict。
 
-    探测 prompt 明确要求"不要输出 JSON"，此时输出仍是合法 JSON dict 即说明
-    json_object 约束真正生效（模型被强制输出 JSON）；网关静默忽略时模型跟随
-    prompt 输出普通句子 → 非 JSON → gateway_blocked。
-
-    已知边界：理论上存在"网关静默忽略 + 模型不听指令仍输出 JSON"的假阳性
-    组合，概率低且 json_object 档位误判代价小（运行时 json_repair 兜底）。
+    已知边界：提示词改合作式后（直接索要 JSON 对象），「网关静默忽略 json_object 但
+    模型本身听话」也会输出合法 JSON → 判 supported（假阳性）。代价小：json_object 是
+    最宽的兼容档位、运行时另有 json_repair 兜底，且下次保存会重新探测。
     """
     try:
         data = json.loads(text.strip())
@@ -1051,167 +1050,71 @@ def _classify_probe_response_tier2(text: str) -> str:
     return "supported"
 
 
-async def _probe_tier_three_samples_async(try_fn, response_format: dict) -> tuple[str, str]:
-    """单档三次采样（异步版）：全过才 supported，限流/超时只重试不计失败。
+async def _probe_tier_samples_async(try_fn, response_format: dict) -> tuple[str, str]:
+    """单档 PROBE_SAMPLES 次采样（异步版）：全过才 supported，任一不通过立即返回该结果。
+
+    零重试纪律（plan 2026-12-14-save-not-gated-by-probe T3）：限流/超时/基础设施错误
+    一律不 sleep 重发——整次探测只有 PROBE_TOTAL_BUDGET_SECONDS 的预算，重发既吃预算
+    又违背「探测期不得并发出第二条请求」；adapter 侧 probe_mode 会话同时 max_retries=0。
+    瞬时错误与「模型不支持」一样只让该档失败，降级链最终落到 prompt_only（运行时最保守
+    档位，等价于未探测），下次保存重新探测即可升档。
 
     Args:
-        try_fn: 单次采样异步函数，签名 () -> await (tier_result, raw_text_or_reason)。
+        try_fn: 单次采样异步函数，签名 () -> (tier_result, raw_text_or_reason)。
                 tier_result 取值: "supported" / "gateway_blocked" / "model_rejected" / "param_conflict" / "rate_limited" / "timeout" / "infra_error"
         response_format: 本档 response_format（用于日志）
 
     Returns:
-        (result, last_raw) 元组：
-        - result: "supported" / "gateway_blocked" / "model_rejected" / "param_conflict" / "rate_limited" / "infra_error"
-        - last_raw: 最后一次采样的 raw 摘要（含异常类名，用于诊断；三次全过时为空字符串）
-
-    Why 三次采样：2026-07-21 实测豆包 Coding Plan 网关行为非确定性（flaky），
-    同一请求 5 次采样 2 次 schema 胜、3 次 prompt 胜。单次探测碰巧命中执行
-    窗口期会误判 json_schema，碰巧命中静默忽略窗口期会误判 prompt_only。
-    三次采样全过才升档——flaky 网关必然 ≥1 次静默忽略，稳定降级 prompt_only；
-    真支持网关（OpenAI）3 次全过，稳定写入 json_schema。
-
-    Why 限流/超时只重试不计失败：RateLimitError / litellm.Timeout /
-    asyncio.TimeoutError ≠ 不支持，只是"这次请求被网关挡了"或"网关慢/抖动"。
-    限流/超时同属 transient infra 问题，sleep 后重试本次采样，直到返回非限流/
-    非超时结果（supported / model_rejected / gateway_blocked）才判定该次采样。
-
-    Why 重试预算整档共享：防止限流/超时期间无限拖延端点。3 次采样共享 2 次
-    重试预算（限流+超时累计），指数退避 5s→10s，最多等 15s。
-    原 5 次预算（退避 155s）在思考链慢响应场景导致 probe 卡死 10+ 分钟，2 次足够覆盖瞬时抖动。
+        (result, last_raw) 元组：全过 → ("supported", "")；否则首个不通过的结果与其
+        raw 摘要（含异常类名，用于诊断）。
     """
-    max_transient_retries = 2
-    transient_retries = 0
-
-    for sample_num in range(1, 4):
-        while True:
-            try:
-                result, raw = await try_fn()
-            except TimeoutError:
-                result, raw = "timeout", "TimeoutError: 采样超时（30s）"
-
-            if result in ("rate_limited", "timeout"):
-                transient_retries += 1
-                if transient_retries > max_transient_retries:
-                    logger.warning(
-                        f"探测限流/超时重试 {max_transient_retries} 次仍未成功，放弃 "
-                        f"(最后错误: {result})"
-                    )
-                    return "rate_limited", raw
-                sleep_seconds = 5 * (2 ** (transient_retries - 1))
-                logger.info(
-                    f"探测采样 {sample_num} {result}，{sleep_seconds}s 后重试 "
-                    f"（第 {transient_retries} 次，response_format={response_format.get('type')}）"
-                )
-                await _asyncio_sleep(sleep_seconds)
-                continue
-            break
-
-        if result == "infra_error":
-            logger.warning(
-                f"探测采样 {sample_num} 基础设施错误（{raw[:80]}），"
-                f"不写配置，提示用户稍后重试"
-            )
-            return "infra_error", raw
-
+    for sample_num in range(1, PROBE_SAMPLES + 1):
+        result, raw = await try_fn()
         if result != "supported":
             logger.info(
-                f"探测采样 {sample_num} 失败（{result}, response_format={response_format.get('type')}），"
-                f"该档不通过"
+                f"探测采样 {sample_num} 未通过（{result}, "
+                f"response_format={response_format.get('type')}），该档不通过（探测期零重试）"
             )
             return result, raw
 
     return "supported", ""
 
 
-@router.post("/api/probe-response-format")
-async def probe_response_format(request: Request) -> dict:
-    """递进探测当前 LLM 配置对 response_format 的支持档位。
+async def probe_response_format_config(config: dict) -> dict:
+    """合作式有界 response_format 探测核心：纯配置进、结果出（不接收 Request）。
 
-    前置条件：调用方（前端 testAndSave）必须先通过 /api/test-llm 连通性
-    测试，确认 LLM 可正常对话。本端点假定连通性已验证，不再处理认证/网络
-    等基础设施类错误（那些应该在连通性测试阶段就被拦截）。
+    /api/probe-response-format 端点与后台探测端点（Task 4）都调本函数——探测逻辑只此
+    一份。config 键名不区分大小写（入口归一），需含 apikey/apibase/model。
 
-    3 档递进（最强→最弱）：
-    - Tier 1: json_schema strict → 三次采样全 verdict == "SCHEMA_ENFORCED" → json_schema
-    - Tier 2: json_object → 三次采样全合法 JSON dict → json_object
-    - Tier 3: 都失败 → prompt_only
+    两档递进（最强→最弱），每档 PROBE_SAMPLES 次采样、全过才升档：
+    - Tier 1: json_schema strict（verdict == "SCHEMA_ENFORCED"）→ json_schema
+    - Tier 2: json_object（合法 JSON dict）→ json_object
+    - 都失败 → prompt_only
 
-    判定原则：冲突式设计 + 异常分类。
-    - 冲突式设计：schema 强制要求 {"verdict": "SCHEMA_ENFORCED"}，prompt 要求
-      "写海洋句子禁止 JSON"——只有 schema 战胜 prompt（网关真执行）才判
-      supported，模型跟随 prompt 输出海洋句子即判 gateway_blocked。
-    - 异常分类：
-      * 没抛异常 + 响应符合该档要求 → "supported"
-      * 没抛异常 + 响应不符合 → "gateway_blocked"
-      * RateLimitError → "rate_limited"（限流，sleep 重试不计失败）
-      * litellm.Timeout / asyncio.TimeoutError → "timeout"（超时，sleep 重试不计失败）
-      * AuthenticationError / APIConnectionError / 5xx → "infra_error"
-        （基础设施错误，该档失败降级，不阻断保存）
-      * BadRequestError / UnsupportedParamsError → "param_conflict"
-        （错误文案含 combination/reasoning_effort——参数组合无效）或
-        "model_rejected"（模型/网关明确拒绝）——两者都只是该档失败降级
+    预算与重试：单次请求 max_tokens=PROBE_MAX_TOKENS；整次探测墙钟
+    PROBE_TOTAL_BUDGET_SECONDS；零重试（采样层不 sleep 重发，adapter 侧 probe_mode
+    会话 max_retries=0 且不走 socket 非流式兜底）——探测期不得并发出第二条请求。
+
+    异常分类（决定该档是否通过）：
+      * 无异常 + 响应符合该档要求 → "supported"；无异常 + 不符合 → "gateway_blocked"
+      * RateLimitError → "rate_limited"；litellm.Timeout / openai.APITimeoutError → "timeout"
+      * AuthenticationError / APIConnectionError / InternalServerError /
+        ServiceUnavailableError → "infra_error"
+      * BadRequestError / UnsupportedParamsError → "param_conflict"（文案含
+        combination/reasoning_effort，参数组合无效）或 "model_rejected"（其余 4xx）
       * 其他异常 → "model_rejected"
+    连通性已由 /api/test-llm 证明，以上一律只让该档失败并继续降级，最终
+    supported + prompt_only（运行时最保守档位，等价于未探测，下次保存重新探测升档），
+    绝不阻断保存。只有「配置本身无法构造」仍返回 probe_failed——那是配置错误。
 
-    新不变量（2026-11-16）：连通性已由 /api/test-llm 证明，因此 response_format
-    探测的任何错误（限流/超时/基础设施/参数冲突/模型拒绝/网关静默忽略）都不得
-    阻断保存：Tier 1 / Tier 2 不通过即继续降级，最终一律返回
-    result="supported" + mode="prompt_only"。只有"配置本身无法构造"
-    （body 读取失败、缺 apikey/apibase/model、get_llm_config 异常）仍返回
-    probe_failed——那是配置错误，不是探测错误。
-
-    Why 三次采样：2026-07-21 实测豆包 Coding Plan 网关行为非确定性（flaky），
-    同一请求 5 次采样 2 次 schema 胜、3 次 prompt 胜。单次探测碰巧命中执行
-    窗口期会误判 json_schema，碰巧命中静默忽略窗口期会误判 prompt_only。
-    三次采样全过才升档——flaky 网关必然 ≥1 次静默忽略，稳定降级 prompt_only；
-    真支持网关（OpenAI）3 次全过，稳定写入 json_schema。
-
-    Why 限流/超时只重试不计失败：RateLimitError / litellm.Timeout /
-    asyncio.TimeoutError ≠ 不支持，只是"这次请求被网关挡了"或"网关慢/抖动"。
-    限流/超时同属 transient infra 问题，sleep 后重试本次采样（指数退避
-    5s→10s，最多 2 次整档共享，累计最多等 15s），直到返回非限流/非超时结果
-    才判定该次采样。
-
-    Why 提示词/基础设施错误不再早返：旧实现把 infra_error / param_conflict /
-    rate_limited 当作 probe_failed 早返，实测 thinkingmachines/inkling-2-small:free
-    对 json_schema 请求回 MissingMessageHeaderError（被 litellm 包成
-    APIConnectionError 子类 MidStreamFallbackError）→ 判 infra_error → 连接
-    测试已通过却保存失败。既然 /api/test-llm 已证明连通性，这类"探测期"错误
-    只说明该档不可用，继续降级即可。
-
-    prompt_only 是运行时最保守档位（等价于"未探测"/未配置 response_format_mode
-    时的行为：只靠提示词要求 JSON，不向 provider 发 response_format），因此
-    保底写入 prompt_only 不会比"没探测过"更差，无需用户手动重试，也不会把
-    用户锁进更弱的路径而无法自愈——下次保存/探测会重新尝试升档。
-
-    真实环境验证（2026-07-21）：
-    - 豆包 Coding Plan：网关行为非确定性（flaky），同一请求 5 次采样 2 次
-      schema 胜、3 次 prompt 胜。三次采样全过才升档，flaky 网关必然 ≥1 次
-      静默忽略，稳定降级 prompt_only。
-    - GLM：网关接受但模型输出漂移 → prompt_only
-    - OpenAI：真正支持 → json_schema（3 次全过）
-
-    约束：本端点独立于 /api/test-llm（启动器复用，禁止改动响应结构）。
+    返回 {result, mode, reason, raw_response}（无其它字段，无 probe_key）；
+    总预算到点 → result="probe_timeout" + mode=None：调用方不得据此写入或改写档位；
+    配置不完整 → probe_failed + mode=None。
     """
 
     from agent.generic.litellm_adapter import LiteLLMSession
 
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    body = {k.lower(): v for k, v in body.items()} if body else {}
-
-    if body:
-        # 用户传了 body（即使 apiKey 为空），用 body 测试——测试 case 传空 apiKey
-        # 期望返回 probe_failed，不应回退读文件配置掩盖问题
-        config = body
-    else:
-        from niu_api.llm_proxy import get_llm_config
-        try:
-            config = get_llm_config(use_lightrag_config=True)
-        except Exception as e:
-            return {"result": "probe_failed", "reason": f"读取配置失败: {e}", "mode": None, "raw_response": ""}
-    config = {k.lower(): v for k, v in config.items()}
+    config = {k.lower(): v for k, v in (config or {}).items()}
 
     # Ollama 等本地模型无需 API Key（apiBase 为 localhost/127.0.0.1 时豁免）
     apibase = config.get("apibase", "")
@@ -1236,16 +1139,16 @@ async def probe_response_format(request: Request) -> dict:
         if k != "response_format_mode"
     }
     probe_litellm_kwargs["allowed_openai_params"] = ["response_format"]
-    # 输出上限遵循标准：配置里有 max_tokens 就透传，没有就不传——
-    # 不传 = 模型/服务端默认上限；写死小值会把推理模型的思考链截断，
-    # 结构化输出直接报 finish_reason=length（2026-10-23 本地 qwen3.8 实证：50 → 502）。
-    _configured_max_tokens = config.get("max_tokens") or config.get("maxtokens")
-    if _configured_max_tokens is not None:
-        probe_litellm_kwargs["max_tokens"] = _configured_max_tokens
+    # 探测输出上限固定 PROBE_MAX_TOKENS（覆盖用户配置）：探测只需要一条短 JSON，
+    # 跟随用户的大值（常为 8k–32k）会让思考链模型把单次采样跑到分钟级，必然吃穿总预算。
+    # 真被截断时服务端报 "structured output was incomplete (finish_reason=length)" →
+    # 本档判 model_rejected 继续降级 prompt_only（见 _try_tier），不报错、不阻断保存。
+    probe_litellm_kwargs["max_tokens"] = PROBE_MAX_TOKENS
 
     base_llm_config = {
         "api_type": config.get("type", "openai"),
-        "apikey": config["apikey"],
+        # 本地网关（Ollama 等）允许无 key：键必须存在（LiteLLMSession 构造要求），值可为空
+        "apikey": config.get("apikey") or "",
         "apibase": config["apibase"],
         "model": config["model"],
         # 探测与生产同参数（组件 3）：reasoning_effort 从配置透传（不再硬编码 None）——
@@ -1257,8 +1160,11 @@ async def probe_response_format(request: Request) -> dict:
         "temperature": config.get("temperature", 0.2),
         "litellm_kwargs": probe_litellm_kwargs,
         # probe read_timeout 10s：豆包网关对 response_format 请求挂起时，10s 不响应基本就是挂起，
-        # 快速失败降级，不等 60s。推理模型首响应慢的场景由外层 wait_for(90s) 兜底。
+        # 快速失败降级，不等 60s。更慢的挂起由外层总预算 PROBE_TOTAL_BUDGET_SECONDS 兜底。
         "read_timeout": 10,
+        # 探测会话零内部重试（adapter：流错误不重试、不走 socket 非流式兜底）——
+        # 「探测期不得并发出第二条请求」的实现点，探测器侧不再各自重试。
+        "probe_mode": True,
     }
     # 参数约束 deny（plan 2026-09-10 D4 / R2-B P2）：手工 cfg 补 capabilities——
     # 来源=落盘 lightrag_llm 段，经 model 绑定判定注入（防恒发 temperature=0.2 误判）
@@ -1285,14 +1191,13 @@ async def probe_response_format(request: Request) -> dict:
         - 抛其他异常 → "model_rejected"（统一视为不支持，reason 记录供诊断）
 
         Why 限流/超时单独分类：RateLimitError / litellm.Timeout ≠ 不支持，只是
-        "这次请求被网关挡了"或"网关慢/抖动"。限流/超时时上层
-        _probe_tier_three_samples_async sleep 后重试本次采样，直到返回非限流/
-        非超时结果才判定。
+        "这次请求被网关挡了"或"网关慢/抖动"。上层不重发（探测期零重试），只让该档
+        失败并继续降级，最终落到 prompt_only。
 
         Why 捕获 litellm.Timeout：慢厂商（本地 Ollama、DeepSeek 推理延迟）的
-        真实超时路径是 litellm 在线程内 read_timeout（60s，覆盖推理模型
-        首响应 20-120s 场景）先抛 litellm.Timeout（APITimeoutError 子类），
-        外层 asyncio.wait_for（90s）几乎永远轮不到。
+        真实超时路径是 litellm 在线程内 read_timeout（探测为 10s）先抛
+        litellm.Timeout（APITimeoutError 子类）；整条链路更长的挂起由外层
+        asyncio.wait_for(PROBE_TOTAL_BUDGET_SECONDS) 兜底（直接 probe_timeout）。
         如果不捕获，litellm.Timeout 会被 generic except Exception 归类
         model_rejected → 失败即停，慢但真支持的厂商被误杀。
 
@@ -1364,55 +1269,99 @@ async def probe_response_format(request: Request) -> dict:
         except Exception as e:
             return "model_rejected", f"{type(e).__name__}: {str(e)[:150]}"
 
-    # Tier 1: json_schema strict，三次采样
-    tier1_result, tier1_raw = await _probe_tier_three_samples_async(
-        lambda: asyncio.wait_for(
-            asyncio.to_thread(_try_tier, _build_probe_response_format_json_schema()),
-            timeout=90,
-        ),
-        _build_probe_response_format_json_schema(),
-    )
+    async def _walk_tiers() -> dict:
+        """两档递进 + 保底：任何错误一律继续降级。"""
+        # Tier 1: json_schema strict，PROBE_SAMPLES 次采样（采样跑在工作线程，
+        # 总预算到点由外层 wait_for 取消——CancelledError 不会被采样层误当 transient）
+        tier1_result, tier1_raw = await _probe_tier_samples_async(
+            lambda: asyncio.to_thread(_try_tier, _build_probe_response_format_json_schema()),
+            _build_probe_response_format_json_schema(),
+        )
 
-    # Tier 1 不通过（rate_limited / timeout / infra_error / param_conflict /
-    # gateway_blocked / model_rejected）一律继续降级，不阻断保存：
-    # 连通性已由 /api/test-llm 证明，探测错误只说明该档不可用。
-    if tier1_result == "supported":
+        # Tier 1 不通过（rate_limited / timeout / infra_error / param_conflict /
+        # gateway_blocked / model_rejected）一律继续降级，不阻断保存：
+        # 连通性已由 /api/test-llm 证明，探测错误只说明该档不可用。
+        if tier1_result == "supported":
+            return {
+                "result": "supported",
+                "mode": "json_schema",
+                "reason": f"Tier 1 {PROBE_SAMPLES} 次采样全通过：模型+网关均稳定支持 json_schema strict 模式",
+                "raw_response": "",
+            }
+
+        # Tier 2: json_object，PROBE_SAMPLES 次采样；同样降级到底（任何错误都不阻断保存）
+        tier2_result, tier2_raw = await _probe_tier_samples_async(
+            lambda: asyncio.to_thread(_try_tier, _build_probe_response_format_json_object()),
+            _build_probe_response_format_json_object(),
+        )
+        if tier2_result == "supported":
+            return {
+                "result": "supported",
+                "mode": "json_object",
+                "reason": f"Tier 1 失败（{tier1_result}），Tier 2 {PROBE_SAMPLES} 次采样全通过：模型支持 json_object 模式",
+                "raw_response": "",
+            }
+
+        # Tier 3: 都失败，prompt_only 保底。
+        # 这是运行时最保守档位（等价于未探测/未写 capabilities 档位：只靠
+        # 提示词要求 JSON，不向 provider 发 response_format）。无论 Tier 1/2 是
+        # 限流、超时、基础设施、参数冲突还是模型拒绝，一律 supported + prompt_only，
+        # 绝不阻断保存。
         return {
             "result": "supported",
-            "mode": "json_schema",
-            "reason": "Tier 1 三次采样全通过：模型+网关均稳定支持 json_schema strict 模式",
+            "mode": "prompt_only",
+            "reason": f"Tier 1（{tier1_result}: {tier1_raw[:60] if tier1_raw else ''}）+ Tier 2（{tier2_result}: {tier2_raw[:60] if tier2_raw else ''}）均未通过，已按 prompt-only 保守档位保存",
             "raw_response": "",
         }
 
-    # Tier 2: json_object，三次采样
-    tier2_result, tier2_raw = await _probe_tier_three_samples_async(
-        lambda: asyncio.wait_for(
-            asyncio.to_thread(_try_tier, _build_probe_response_format_json_object()),
-            timeout=90,
-        ),
-        _build_probe_response_format_json_object(),
-    )
-
-    # Tier 2 同样降级到底（任何错误都不阻断保存）
-    if tier2_result == "supported":
+    # 总预算：两档采样的整体墙钟上限。到点立即返回 probe_timeout，不重发、不下档位
+    # 结论——超时 ≠ 不支持，判成 prompt_only 会把"慢但真支持"的网关打回保守档；
+    # mode=None 让调用方（后台写档位的 Task 4）既不写新档位也不降级既有档位。
+    try:
+        return await asyncio.wait_for(_walk_tiers(), timeout=PROBE_TOTAL_BUDGET_SECONDS)
+    except (TimeoutError, asyncio.TimeoutError):
+        logger.warning(
+            f"response_format 探测超过总预算 {PROBE_TOTAL_BUDGET_SECONDS}s，"
+            f"本次不下档位结论（保留既有档位，下次保存重新探测）"
+        )
         return {
-            "result": "supported",
-            "mode": "json_object",
-            "reason": f"Tier 1 失败（{tier1_result}），Tier 2 三次采样全通过：模型支持 json_object 模式",
+            "result": "probe_timeout",
+            "mode": None,
+            "reason": f"探测超过总预算 {PROBE_TOTAL_BUDGET_SECONDS}s（网关对 response_format 请求响应过慢），未判定档位",
             "raw_response": "",
         }
 
-    # Tier 3: 都失败，prompt_only 保底。
-    # 这是运行时最保守档位（等价于未探测/未配置 response_format_mode：只靠
-    # 提示词要求 JSON，不向 provider 发 response_format）。无论 Tier 1/2 是
-    # 限流、超时、基础设施、参数冲突还是模型拒绝，一律 supported + prompt_only，
-    # 绝不阻断保存。
-    return {
-        "result": "supported",
-        "mode": "prompt_only",
-        "reason": f"Tier 1（{tier1_result}: {tier1_raw[:60] if tier1_raw else ''}）+ Tier 2（{tier2_result}: {tier2_raw[:60] if tier2_raw else ''}）均未通过，已按 prompt-only 保守档位保存",
-        "raw_response": "",
-    }
+
+@router.post("/api/probe-response-format")
+async def probe_response_format(request: Request) -> dict:
+    """递进探测当前 LLM 配置对 response_format 的支持档位（HTTP 入口）。
+
+    本端点只做「解析 body + 空 body 时读已保存的有效配置 + 委托核心」，探测逻辑的
+    唯一实现在 probe_response_format_config（后台探测端点复用同一核心，禁两处实现）。
+    返回 {result, mode, reason, raw_response}；result ∈ {supported, gateway_blocked,
+    model_rejected, param_conflict, probe_timeout, probe_failed}。
+
+    约束：本端点独立于 /api/test-llm（启动器复用，禁止改动响应结构）。
+    """
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    body = {k.lower(): v for k, v in body.items()} if body else {}
+
+    if body:
+        # 用户传了 body（即使 apiKey 为空），用 body 测试——测试 case 传空 apiKey
+        # 期望返回 probe_failed，不应回退读文件配置掩盖问题
+        config = body
+    else:
+        from niu_api.llm_proxy import get_llm_config
+        try:
+            config = get_llm_config(use_lightrag_config=True)
+        except Exception as e:
+            return {"result": "probe_failed", "reason": f"读取配置失败: {e}", "mode": None, "raw_response": ""}
+
+    return await probe_response_format_config(config)
 
 
 @router.post("/api/model-capability-probe")

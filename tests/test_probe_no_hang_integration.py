@@ -96,7 +96,7 @@ async def _call_probe_direct(config: dict) -> dict:
         _build_probe_response_format_json_schema,
         _classify_probe_response_tier1,
         _classify_probe_response_tier2,
-        _probe_tier_three_samples_async,
+        _probe_tier_samples_async,
     )
 
     # 复制 probe_response_format 端点的核心逻辑（compat.py:1490-1748）
@@ -184,7 +184,7 @@ async def _call_probe_direct(config: dict) -> dict:
             return "model_rejected", f"{type(e).__name__}: {str(e)[:150]}"
 
     # Tier 1: json_schema strict
-    tier1_result, tier1_raw = await _probe_tier_three_samples_async(
+    tier1_result, tier1_raw = await _probe_tier_samples_async(
         lambda: asyncio.wait_for(
             asyncio.to_thread(_try_tier, _build_probe_response_format_json_schema()),
             timeout=30,
@@ -198,7 +198,7 @@ async def _call_probe_direct(config: dict) -> dict:
     # Tier 1 任何不通过都继续降级（限流/超时/基础设施一律不阻断，端点新不变量）
 
     # Tier 2: json_object
-    tier2_result, tier2_raw = await _probe_tier_three_samples_async(
+    tier2_result, tier2_raw = await _probe_tier_samples_async(
         lambda: asyncio.wait_for(
             asyncio.to_thread(_try_tier, _build_probe_response_format_json_object()),
             timeout=30,

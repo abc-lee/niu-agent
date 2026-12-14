@@ -853,6 +853,10 @@ class LiteLLMSession(BaseSession):
         # 续跑分支按 stop_check 同型先例重算覆盖本属性（R8）。
         self.capabilities_deny = parse_capabilities_deny(cfg.get("capabilities"), cfg.get("model", ""))
         self._deny_filter_logged = False  # per-session 首次生效 info 日志标志
+        # 探测会话标志（response_format 探测 cfg 置 True）：本会话零内部重试——
+        # 流错误不重试、不走 socket 非流式兜底，任何一次调用都只发一条请求。
+        # 探测的时间预算在探测器侧（总预算 + 超时即返回），重试会让第二条请求逃逸预算。
+        self.probe_mode = bool(cfg.get("probe_mode"))
 
     def _default_stop_check(self):
         """默认 stop 检查：call-time 解析模块全局 is_stop_requested（monkeypatch 生效）。"""
@@ -1219,8 +1223,9 @@ class LiteLLMSession(BaseSession):
 
             is_socket_error = "10038" in error_msg or "10054" in error_msg or "non-socket" in error_msg.lower()
 
-            if is_socket_error and not full_content:
+            if is_socket_error and not full_content and not self.probe_mode:
                 # Windows socket error with empty content → non-stream fallback
+                # （探测会话不兜底：非流式重发同样是"第二条请求"，探测期零重试）
                 logger.warning(f"[STREAM] Socket error with empty content, trying non-stream fallback: {e}")
                 try:
                     fallback_params = {**request_params, "stream": False}
@@ -1280,7 +1285,8 @@ class LiteLLMSession(BaseSession):
                     logger.warning(f"[STREAM] Fatal error ({type(e).__name__}), no retry")
                     _stream_error_type = "fatal"
                 else:
-                    max_retries = 3 if error_type == "retryable" else 2
+                    # 探测会话零内部重试（probe_mode）；非探测会话重试形态不变
+                    max_retries = 0 if self.probe_mode else (3 if error_type == "retryable" else 2)
                     retry_succeeded = False
                     for retry_idx in range(1, max_retries + 1):
                         if self.stop_check():
@@ -1329,7 +1335,10 @@ class LiteLLMSession(BaseSession):
                     if not retry_succeeded:
                         if _stream_error_type is None:
                             _stream_error_type = "retry_exhausted"
-                        logger.error(f"[STREAM] All {max_retries} retries exhausted")
+                        if max_retries:
+                            logger.error(f"[STREAM] All {max_retries} retries exhausted")
+                        else:
+                            logger.info("[STREAM] 探测会话（probe_mode）零重试，流错误即为终态")
 
         # === 截断标记注入 ===
         # A1: finish_reason="length" — 模型侧截断
