@@ -1364,6 +1364,62 @@ async def probe_response_format(request: Request) -> dict:
     return await probe_response_format_config(config)
 
 
+# 后台探测任务的强引用：create_task 的返回值若无人持有，任务对象可能在跑完前被 GC
+# （事件循环只持弱引用）→ 探测中途静默消失、档位永不写入。完成即移除。
+_BG_PROBE_TASKS: set = set()
+
+
+async def _run_response_format_probe_bg(cfg: dict, expect_model: str, expect_api_base: str) -> None:
+    """后台探测执行体：探测 → 仅 supported 才写档位（档位唯一写入点，带漂移守卫）。
+
+    永不抛：探测/写盘的任何异常只记日志——前端 fire-and-forget，配置早已落盘，
+    后台失败不得回流成用户可见错误。
+    """
+    try:
+        result = await probe_response_format_config(cfg)
+        mode = result.get("mode")
+        if result.get("result") != "supported" or not mode:
+            # 失败/超时（mode=None）一律不写：既不写新档位，也不降级既有档位
+            logger.info(f"[rf_bg] 探测未定档（result={result.get('result')}），保留既有档位")
+            return
+        from niu_api.internal.response_format_mode_store import write_response_format_mode
+        written = write_response_format_mode(
+            mode,
+            lightrag=True,
+            expect_model=expect_model,
+            expect_api_base=expect_api_base,
+        )
+        logger.info(
+            f"[rf_bg] 档位 {mode} → capabilities "
+            f"{'已写入' if written else '未写入（配置在探测期间已变更，漂移守卫生效）'}"
+        )
+    except Exception as e:  # noqa: BLE001 - 后台任务不得向事件循环抛异常
+        logger.warning(f"[rf_bg] 后台 response_format 探测异常（忽略，不影响已保存的配置）: {e}")
+
+
+@router.post("/api/probe-response-format-bg")
+async def probe_response_format_bg() -> dict:
+    """后台触发 response_format 探测：立即返回 {triggered: true}，探测在 create_task 里跑。
+
+    设置页保存后 fire-and-forget 调用（保存不再被探测阻断）：无 body 依赖，探测对象 =
+    **已保存**的有效配置，由 `get_llm_config(use_lightrag_config=True)` 负责 lightrag 继承
+    （lightrag_llm.model="" 走主段；有独立入库模型则该段生效，customized 天然覆盖），
+    前端不拼装任何 payload——探测对象与运行时对象同源。
+
+    expect_model/expect_api_base 取探测起点的有效值：单次探测实测 19–214s，期间用户可能换
+    模型/换网关，写入器据此守卫，A 模型的结论不会绑到 B 配置。
+    """
+    from niu_api.llm_proxy import get_llm_config
+
+    cfg = get_llm_config(use_lightrag_config=True)
+    task = asyncio.create_task(
+        _run_response_format_probe_bg(cfg, cfg.get("model") or "", cfg.get("apibase") or "")
+    )
+    _BG_PROBE_TASKS.add(task)
+    task.add_done_callback(_BG_PROBE_TASKS.discard)
+    return {"triggered": True}
+
+
 @router.post("/api/model-capability-probe")
 async def model_capability_probe(request: Request) -> dict:
     """探测模型能力（reasoning_effort/thinking/response_format/tools），写能力档案。
