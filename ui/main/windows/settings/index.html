@@ -274,6 +274,8 @@
   </style>
   <!-- 命名配置深合并纯函数（UMD self 分支暴露 window.ConfigMerge；契约 plan §0 C1） -->
   <script src="../../lib/config-merge.js"></script>
+  <!-- 保存编排（UMD self 分支暴露 window.SaveFlow；保存先行、探测转后台；契约 plan Task 5/6） -->
+  <script src="../../lib/save-flow.js"></script>
 </head>
 <body>
   <div class="titlebar">
@@ -1315,67 +1317,33 @@
       const result = await window.electronAPI.testConnection(mergedConfig.llm);
 
       if (result.success) {
-        // C5：customized（判定基底 = 步骤 1 重读的 fileBase）→ 跳过 response_format 探测、
-        // probeResults 传 null（mergeConfig C3 整段透传，探测产物不覆写自定义段；
-        // R4 风险备案：运行时三档治理兜底）。status 文案同步省略 probeReason 后缀——
-        // customized 路径无探测结果，不得出现「(undefined)」（R3-A P3-c）
-        const lightragCustomized = !isLightragInherited(fileBase);
-        let probeResults = null;
-        let probeReason = '';
-        if (!lightragCustomized) {
-          // 步骤 4：测试通过后追加 response_format 探测（3 档递进）
-          setStatus('探测格式化输出能力中（可能需要 1-5 分钟（三次采样 + 限流/超时重试））...', 'loading');
-          // probe payload 组装结构照现状混合构造（R1 双审同抓 P2-2/P3-4 钉死）：
-          // llm 连接字段（probe 恒用对话模型连接，不用 mergedConfig.lightrag_llm 连接字段）
-          // + 入库 select 值/lightrag kwargs——仅 kwargs/RE 来源换合并值 mergedConfig.lightrag_llm，
-          // 保证探测环境 = 运行时环境，探测档位结果对运行时才有效
-          const probeConfig = {
-            ...mergedConfig.llm,
-            reasoning_effort: mergedConfig.lightrag_llm.reasoning_effort,
-            temperature: mergedConfig.lightrag_llm.temperature,
-            litellm_kwargs: mergedConfig.lightrag_llm.litellm_kwargs,
-          };
-          const probeResult = await window.electronAPI.probeResponseFormat(probeConfig);
-
-          // probe_failed 仅剩两类：配置本身无法构造（缺 apikey/apibase/model、
-          // 读配置失败），或 IPC/HTTP 传输失败（响应解析失败/超时/连接错误）。
-          // 后端探测期的限流/超时/基础设施/参数冲突一律返回 supported +
-          // prompt_only 保底，不再阻断保存。
-          // Why（用户核心原则）：测试失败不写文件，测试成功才写。失败时写文件会
-          // 产生缺 response_format_mode 的不完整配置，知识图谱运行时拿不到
-          // Response 格式档位。不自动关窗，让用户决定重试或放弃。
-          if (probeResult.result !== 'supported') {
-            setStatus('格式化输出探测失败（' + (probeResult.reason || '未知错误') + '），配置未保存。请稍后点击按钮重试。', 'error');
-            return;
-          }
-
-          const responseFormatMode = probeResult.mode || 'prompt_only';
-          probeResults = { response_format_mode: responseFormatMode, allowed_openai_params: responseFormatMode === 'prompt_only' ? [] : ['response_format'] };
-          probeReason = probeResult.reason || `格式化输出档位: ${responseFormatMode}`;
-        }
-
-        // 步骤 5：保存配置（仅连通性测试 + probe 探测都成功才执行到这里）——
-        // save-config C2 签名：后端保存时刻重读 fileBase + mergeConfig 同函数深合并
-        // + 写 user-config.json + 合集单条 upsert + /api/config/reload
-        setStatus(lightragCustomized ? '保存配置中...' : '保存配置中...（' + probeReason + '）', 'loading');
-        const saveResult = await window.electronAPI.saveConfig({
-          configName,
-          formValues,
-          probeResults,
-          loadedNamedEntry,
-        });
-        if (saveResult.success) {
+        // 步骤 4/5：保存先行——配置立即落盘，格式化输出探测降级为后端后台任务。
+        // Why：探测实测单次 19–214s，且探测端点可能不可达/永不响应；把保存挂在探测
+        // 结果上会让用户白等，也让「测试通过却因探测失败不写文件」留下不完整配置。
+        // 现在前端不再拼装探测 payload、也不再据 probeResult 决定是否保存：
+        // runSaveFlow 强制 probeResults: null（save-config IPC 四键契约
+        // {configName, formValues, probeResults, loadedNamedEntry}），
+        // 保存成功后 fire-and-forget 触发 /api/probe-response-format-bg，由后端读
+        // **已保存**配置（继承/customized 独立入库模型都由 get_llm_config 处理）探测。
+        let collectionWarning = '';
+        const out = await window.SaveFlow.runSaveFlow({
+          saveConfig: async (p) => {
+            const r = await window.electronAPI.saveConfig(p);
+            if (r && r.success && r.collectionWarning) collectionWarning = r.collectionWarning;
+            return r;
+          },
+          triggerBackgroundProbe: () => window.electronAPI.triggerBackgroundProbe(),
+          setStatus,
+        }, { savePayload: { configName, formValues, probeResults: null, loadedNamedEntry } });
+        if (out.saved) {
           testPassedInSession = true;
-          if (saveResult.collectionWarning) {
+          if (collectionWarning) {
             // 合集写失败保护路径（spec §3.2 步骤 5 ④/⑥）：主配置已保存但合集未同步——
             // 提示警告 + 不启动 1.5s 自动关窗（防警告被关窗吞掉，R1-A P3-3）
-            setStatus('配置已保存，但配置合集同步失败（' + saveResult.collectionWarning + '）', 'success');
+            setStatus('配置已保存，但配置合集同步失败（' + collectionWarning + '）', 'success');
           } else {
-            setStatus(lightragCustomized ? '模型测试通过，配置已保存！' : '模型测试通过，配置已保存！格式化输出: ' + probeReason, 'success');
             setTimeout(() => { window.electronAPI.closeWindow(); }, 1500);
           }
-        } else {
-          setStatus('保存失败: ' + saveResult.error, 'error');
         }
       } else {
         setStatus('模型测试失败: ' + (result.message || '请检查配置'), 'error');
