@@ -21,6 +21,9 @@ from fastapi.testclient import TestClient
 import niu_api.compat as compat
 import niu_api.config as niu_config
 import niu_api.internal.response_format_mode_store as rf_store
+from niu_api.internal.response_format_mode_store import (
+    write_response_format_mode as _real_write,
+)
 
 MAIN_LLM = {
     "model": "main-m",
@@ -185,8 +188,9 @@ def test_bg_reads_effective_config_including_inheritance(client, monkeypatch, tm
 
 
 def test_bg_writes_capabilities_only_on_supported(client, monkeypatch, tmp_config):
-    """supported → 档位写进 lightrag_llm.capabilities；非 supported（model_rejected + mode=None）
-    → 写入器一次也不调（失败不写、也不降级既有档位）。"""
+    """可发送档位（json_schema）→ 写进 lightrag_llm.capabilities；
+    而共用核心对**一切失败**的返回形态 `supported + prompt_only`（降级链保底）不得写——
+    写了就等于一次瞬时失败清空用户已验证的档位。"""
     path = _write_config(tmp_config)
     writer = _StubWriter()
     monkeypatch.setattr(rf_store, "write_response_format_mode", writer)
@@ -199,13 +203,34 @@ def test_bg_writes_capabilities_only_on_supported(client, monkeypatch, tmp_confi
     assert writer.calls[0]["lightrag"] is True
     assert _read(path)["lightrag_llm"].get("capabilities") is None, "写入器被打桩，文件不该被动"
 
-    baseline = len(writer.calls)
-    fail_stub = _StubProbe(result="model_rejected", mode=None)
-    monkeypatch.setattr(compat, "probe_response_format_config", fail_stub)
+    # 失败形态真值 = supported + prompt_only（不是 model_rejected + mode=None）：
+    # 清档行为只有**真实写入器**才有，故这一步把写入器换回真实实现。
+    monkeypatch.setattr(rf_store, "write_response_format_mode", _real_write)
+    path = _write_config(tmp_config, lightrag_llm={
+        "model": "",
+        "apiBase": "",
+        "litellm_kwargs": {"allowed_openai_params": ["response_format"]},
+        "capabilities": {
+            "model": "main-m",
+            "api_base": "https://gw-main/v1",
+            "response_format_mode": "json_schema",
+            "probed_at": "2026-01-01T00:00:00",
+        },
+    })
+    before = _read(path)
+    degrade_stub = _StubProbe(result="supported", mode="prompt_only")
+    monkeypatch.setattr(compat, "probe_response_format_config", degrade_stub)
     assert _post_bg(client).json() == {"triggered": True}
-    assert fail_stub.done.wait(2.0)
+    assert degrade_stub.done.wait(2.0)
     _wait_for(lambda: False, timeout=0.5)  # 写入在同一协程内紧跟探测返回，0.5s 足够暴露
-    assert len(writer.calls) == baseline, "非 supported 结论不得写档位"
+
+    after = _read(path)
+    assert after == before, (
+        "supported+prompt_only 改写了文件 = 清空用户已验证档位（违反「失败一律不写」）"
+    )
+    caps = after["lightrag_llm"]["capabilities"]
+    assert caps["response_format_mode"] == "json_schema"
+    assert "response_format" in after["lightrag_llm"]["litellm_kwargs"]["allowed_openai_params"]
 
 
 def test_bg_does_not_write_on_probe_timeout(client, monkeypatch, tmp_config):

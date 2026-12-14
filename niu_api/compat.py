@@ -1370,7 +1370,14 @@ _BG_PROBE_TASKS: set = set()
 
 
 async def _run_response_format_probe_bg(cfg: dict, expect_model: str, expect_api_base: str) -> None:
-    """后台探测执行体：探测 → 仅 supported 才写档位（档位唯一写入点，带漂移守卫）。
+    """后台探测执行体：探测 → 仅**可发送档位**（json_schema/json_object）才写
+    （档位唯一写入点，带漂移守卫）。
+
+    判据用 mode 不用 result：共用核心对一切失败（限流/超时/网关静默忽略/4xx）都沿降级链
+    返回 `result="supported", mode="prompt_only"`（保底语义）。按 result 判定 ⇒ 一次瞬时失败
+    就把用户已验证的 json_schema 清掉（写入器 pop 档位键 + 从 allowed_openai_params 摘掉
+    response_format），违反「失败一律不写」。prompt_only 不写即可：运行时读不到档位就是
+    prompt_only，陈旧档位由 lightrag_manager 的 BadRequestError → prompt-only 重试兜底。
 
     永不抛：探测/写盘的任何异常只记日志——前端 fire-and-forget，配置早已落盘，
     后台失败不得回流成用户可见错误。
@@ -1378,11 +1385,13 @@ async def _run_response_format_probe_bg(cfg: dict, expect_model: str, expect_api
     try:
         result = await probe_response_format_config(cfg)
         mode = result.get("mode")
-        if result.get("result") != "supported" or not mode:
-            # 失败/超时（mode=None）一律不写：既不写新档位，也不降级既有档位
-            logger.info(f"[rf_bg] 探测未定档（result={result.get('result')}），保留既有档位")
+        from niu_api.internal.response_format_mode_store import SENDABLE_MODES, write_response_format_mode
+        if mode not in SENDABLE_MODES:
+            # 含降级链的 supported+prompt_only、超时与配置错的 mode=None：既不写新档位也不降级既有档位
+            logger.info(
+                f"[rf_bg] 未定出可发送档位（result={result.get('result')}, mode={mode}），保留既有档位"
+            )
             return
-        from niu_api.internal.response_format_mode_store import write_response_format_mode
         written = write_response_format_mode(
             mode,
             lightrag=True,
