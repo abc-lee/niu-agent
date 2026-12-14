@@ -11,8 +11,23 @@ const http = require('http');
  */
 function triggerBackgroundProbe(port, { timeoutMs = 5000 } = {}) {
   return new Promise((resolve) => {
+    let req;
+    // 单次生效 + 全路径清定时器：error/timeout/硬截止/响应结束/提前关闭 谁先到都算
+    let done = false;
+    const finish = (summary) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(summary);
+    };
+    // 硬截止（自发起计）——`timeout` 只是 socket 空闲超时，慢速滴流的响应可以远超它
+    const timer = setTimeout(() => {
+      if (req) req.destroy();
+      finish({ ok: false, reason: `HTTP 超时（${timeoutMs}ms）` });
+    }, timeoutMs);
+    timer.unref();  // 触发即忘：不得把 main 进程/测试事件循环钉住
     try {
-      const req = http.request({
+      req = http.request({
         hostname: '127.0.0.1',
         port: parseInt(port, 10),
         path: '/api/probe-response-format-bg',
@@ -20,16 +35,21 @@ function triggerBackgroundProbe(port, { timeoutMs = 5000 } = {}) {
         headers: { 'Content-Type': 'application/json', 'Content-Length': 2 },
         timeout: timeoutMs
       });
-      req.on('error', (e) => { resolve({ ok: false, reason: e.message }); });  // 后端不可达——忽略
-      req.on('timeout', () => { req.destroy(); resolve({ ok: false, reason: `HTTP 超时（${timeoutMs}ms）` }); });
+      req.on('error', (e) => { finish({ ok: false, reason: e.message }); });  // 后端不可达——忽略
+      req.on('timeout', () => { req.destroy(); finish({ ok: false, reason: `HTTP 超时（${timeoutMs}ms）` }); });
       req.on('response', (res) => {
         res.resume();  // 响应体丢弃（结果忽略）
-        res.on('end', () => { resolve({ ok: true, status: res.statusCode }); });
+        // 只看 end 不够：后端崩溃/代理断开时 res 只发 close（aborted），永不 end
+        res.on('close', () => {
+          finish(res.complete
+            ? { ok: true, status: res.statusCode }
+            : { ok: false, reason: '响应提前关闭' });
+        });
       });
       req.write('{}');
       req.end();
     } catch (e) {
-      resolve({ ok: false, reason: String(e) });
+      finish({ ok: false, reason: String(e) });
     }
   });
 }

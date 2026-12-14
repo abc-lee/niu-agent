@@ -1897,9 +1897,9 @@ ipcMain.handle('probe-response-format', async (event, config) => {
 // 保存先行——本 IPC 只触发不等待结果，永不 reject（后端不可达/超时都不得炸渲染层）。
 ipcMain.handle('trigger-background-probe', (event, params) => {
   const opts = (params && typeof params === 'object') ? params : {};
-  return triggerBackgroundProbe(process.env.NIU_API_PORT || 9876, {
-    timeoutMs: Number(opts.timeoutMs) || 5000
-  });
+  const n = Number(opts.timeoutMs);
+  const timeoutMs = Number.isFinite(n) && n > 0 ? n : 5000;  // 0/负/NaN → 默认 5s，不静默变别的值
+  return triggerBackgroundProbe(process.env.NIU_API_PORT || 9876, { timeoutMs });
 });
 
 // 能力探测档案路径：~/.niu/model_capabilities.json（与 niu_api/model_probe.py

@@ -61,4 +61,54 @@ describe('triggerBackgroundProbe', () => {
     const result = await triggerBackgroundProbe(port);
     assert.ok(result && result.ok === false, `应返回失败摘要，实得 ${JSON.stringify(result)}`);
   });
+
+  test('③响应头已发但 body 提前 FIN → 不永久 pending（resolve ok:false）', async () => {
+    const server = http.createServer((req, res) => {
+      // 后端崩溃/代理断开形态：头已发、Content-Length 永不满足，50ms 后 FIN 关闭
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 100 });
+      res.flushHeaders();
+      setTimeout(() => res.destroy(), 50);
+    });
+    const port = await listen(server);
+    try {
+      const startedAt = Date.now();
+      const p = triggerBackgroundProbe(port, { timeoutMs: 1500 });
+      // 只等 res.on('end') 的实现永不 settle → race 兜住，断言而不是让测试挂死
+      const outcome = await Promise.race([
+        p.then((r) => ({ settled: true, r })),
+        delay(2000).then(() => ({ settled: false }))
+      ]);
+      const elapsed = Date.now() - startedAt;
+      assert.ok(outcome.settled, `promise 永久 pending（${elapsed}ms 仍未 settle）`);
+      // 50ms 就 FIN——靠 close 快路径秒回；若只靠硬截止(1500ms)兜，此断言红
+      assert.ok(elapsed < 500, `响应提前关闭应秒 settle，实测 ${elapsed}ms`);
+      assert.equal(outcome.r.ok, false, `应返回失败摘要，实得 ${JSON.stringify(outcome.r)}`);
+    } finally {
+      await shutdown(server);
+    }
+  });
+
+  test('④慢速滴流（socket 永不空闲）→ 硬截止仍按 timeoutMs settle', async () => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });  // 无 Content-Length → chunked
+      res.flushHeaders();
+      const iv = setInterval(() => res.write('x'), 100);  // 每 100ms 滴一点：socket 空闲超时永不触发
+      res.on('close', () => clearInterval(iv));
+    });
+    const port = await listen(server);
+    try {
+      const startedAt = Date.now();
+      const p = triggerBackgroundProbe(port, { timeoutMs: 300 });
+      const outcome = await Promise.race([
+        p.then((r) => ({ settled: true, r })),
+        delay(2000).then(() => ({ settled: false }))
+      ]);
+      const elapsed = Date.now() - startedAt;
+      assert.ok(outcome.settled, `滴流下永不 settle（缺硬截止）：${elapsed}ms`);
+      assert.ok(elapsed >= 250 && elapsed < 900, `应在硬截止(300ms) 附近 settle，实测 ${elapsed}ms`);
+      assert.equal(outcome.r.ok, false, `应返回失败摘要，实得 ${JSON.stringify(outcome.r)}`);
+    } finally {
+      await shutdown(server);
+    }
+  });
 });
