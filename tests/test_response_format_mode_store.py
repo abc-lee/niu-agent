@@ -227,6 +227,104 @@ def test_write_lightrag_inherits_main_model(tmp_path):
     assert data["llm"]["model"] == "main-m"
 
 
+def test_new_kwargs_section_inherits_effective_kwargs(tmp_path, monkeypatch):
+    """承载性缺陷（fix3）：目标段无 litellm_kwargs 时**不得**新建稀疏 dict——llm_proxy 继承分支
+    「lightrag 段有 litellm_kwargs 就整段替换主段」，只含 allowed_openai_params 的稀疏 dict 会把主段
+    thinking/max_tokens 整体遮蔽，档位写入悄悄改变 lightrag 调用行为。基底 = 有效段 kwargs 深拷贝
+    （与 get_llm_config 同语义），且不得与主段共享同一对象（顺手污染主段）。交叉断言直接调 get_llm_config。
+    """
+    import niu_api.config as niu_config
+    from niu_api.llm_proxy import get_llm_config
+
+    main_kwargs = {"thinking": {"type": "disabled"}, "max_tokens": 123}
+    cfg = {
+        "llm": {"model": "main-m", "apiBase": "https://main/v1", "apiKey": "k", "type": "openai",
+                "litellm_kwargs": dict(main_kwargs)},
+        "lightrag_llm": {"model": "", "apiBase": ""},
+    }
+    path = tmp_path / "user-config.json"
+    path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(niu_config, "CONFIG_PATH", str(path))
+
+    assert write_response_format_mode(
+        "json_schema", lightrag=True, config_path=path,
+        expect_model="main-m", expect_api_base="https://main/v1",
+    ) is True
+
+    runtime = get_llm_config(use_lightrag_config=True)
+    kwargs = runtime["litellm_kwargs"]
+    assert kwargs["thinking"] == {"type": "disabled"}, "主段 kwargs 被稀疏 dict 遮蔽"
+    assert kwargs["max_tokens"] == 123
+    assert kwargs["allowed_openai_params"] == ["response_format"]
+
+    data = _read(path)
+    assert data["llm"]["litellm_kwargs"] == main_kwargs, "深拷贝：不得与主段共享对象、不得顺手污染主段"
+    assert data["lightrag_llm"]["litellm_kwargs"]["thinking"] == {"type": "disabled"}
+
+    # 独立 model 段：基底取该段自身 kwargs（照 get_llm_config 独立分支），主段 kwargs 不入
+    cfg["lightrag_llm"] = {"model": "own-m", "apiBase": "https://own/v1",
+                           "litellm_kwargs": {"temperature": 0.2}}
+    path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    assert write_response_format_mode(
+        "json_object", lightrag=True, config_path=path,
+        expect_model="own-m", expect_api_base="https://own/v1",
+    ) is True
+    data = _read(path)
+    assert data["lightrag_llm"]["litellm_kwargs"] == {
+        "temperature": 0.2, "allowed_openai_params": ["response_format"]
+    }, "已有 kwargs 走原合并：只挂 allowed，不把主段 thinking 塞进独立段"
+    assert data["llm"]["litellm_kwargs"] == main_kwargs
+    runtime = get_llm_config(use_lightrag_config=True)
+    assert runtime["litellm_kwargs"]["temperature"] == 0.2
+    assert runtime["litellm_kwargs"]["allowed_openai_params"] == ["response_format"]
+
+    # 独立 model 段但自身无 kwargs → 基底回落主段（照 get_llm_config 独立分支的 litellm_kwargs 回落）
+    cfg["lightrag_llm"] = {"model": "own-m", "apiBase": "https://own/v1"}
+    path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    assert write_response_format_mode("json_object", lightrag=True, config_path=path) is True
+    data = _read(path)
+    assert data["lightrag_llm"]["litellm_kwargs"]["thinking"] == {"type": "disabled"}
+    assert data["lightrag_llm"]["litellm_kwargs"]["allowed_openai_params"] == ["response_format"]
+    assert data["llm"]["litellm_kwargs"] == main_kwargs
+
+    # 段内是空 dict kwargs：get_llm_config 视同「没有 kwargs」（`not lightrag_llm.get("litellm_kwargs")` →
+    # 回落主段）⇒ 同样不得只挂 allowed（那还是稀疏 dict，照样遮蔽主段 thinking/max_tokens）
+    cfg["llm"] = {"model": "main-m", "apiBase": "https://main/v1", "apiKey": "k", "type": "openai",
+                  "litellm_kwargs": dict(main_kwargs)}
+    cfg["lightrag_llm"] = {"model": "", "apiBase": "", "litellm_kwargs": {}}
+    path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    assert write_response_format_mode("json_schema", lightrag=True, config_path=path) is True
+    data = _read(path)
+    assert data["lightrag_llm"]["litellm_kwargs"] == {
+        "thinking": {"type": "disabled"}, "max_tokens": 123,
+        "allowed_openai_params": ["response_format"],
+    }, "空 dict 上挂 allowed 仍是稀疏 dict"
+    runtime = get_llm_config(use_lightrag_config=True)
+    assert runtime["litellm_kwargs"]["thinking"] == {"type": "disabled"}
+    assert runtime["litellm_kwargs"]["allowed_openai_params"] == ["response_format"]
+    assert data["llm"]["litellm_kwargs"] == main_kwargs
+
+    # 独立 model 段 + 空 dict kwargs：get_llm_config 独立分支同样按真值回落主段 ⇒ 基底仍取主段
+    cfg["lightrag_llm"] = {"model": "own-m", "apiBase": "https://own/v1", "litellm_kwargs": {}}
+    path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    assert write_response_format_mode("json_object", lightrag=True, config_path=path) is True
+    data = _read(path)
+    assert data["lightrag_llm"]["litellm_kwargs"] == {
+        "thinking": {"type": "disabled"}, "max_tokens": 123,
+        "allowed_openai_params": ["response_format"],
+    }
+    assert data["llm"]["litellm_kwargs"] == main_kwargs
+
+    # 主段自己（lightrag=False）无 kwargs → 不注入任何基底，只挂 allowed
+    cfg["llm"] = {"model": "main-m", "apiBase": "https://main/v1", "apiKey": "k"}
+    cfg["vision_llm"] = {"model": "v1"}
+    path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    assert write_response_format_mode("json_schema", lightrag=False, config_path=path) is True
+    data = _read(path)
+    assert data["llm"]["litellm_kwargs"] == {"allowed_openai_params": ["response_format"]}
+    assert data["vision_llm"] == {"model": "v1"}
+
+
 def test_prompt_only_removes_mode_key(tmp_path):
     """prompt_only == 删除 response_format_mode（保留 deny/input/probed_at），读侧随即判废。"""
     path = _cfg(tmp_path, {

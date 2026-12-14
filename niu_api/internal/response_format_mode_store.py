@@ -12,6 +12,7 @@
 （保留 deny/input/probed_at）。
 """
 
+import copy
 import json
 import logging
 import os
@@ -106,34 +107,57 @@ def _effective_connection(data: dict, section: dict, lightrag: bool) -> tuple[st
     return main.get("model") or "", main.get("apiBase") or ""
 
 
-def _apply_allowed_openai_params(section: dict, *, sendable: bool) -> None:
+def _effective_kwargs(data: dict) -> dict:
+    """本模块**新建** litellm_kwargs 时的基底 = 主 llm 段 kwargs 深拷贝（照 `get_llm_config` 的回落语义）。
+
+    llm_proxy 继承分支是「lightrag 段有 litellm_kwargs 就整段替换主段」：若在无 kwargs 的 lightrag 段上
+    新建只含 allowed_openai_params 的稀疏 dict，主段的 thinking / max_tokens 等 kwargs 会被整体遮蔽，
+    lightrag 调用行为被档位写入悄悄改变。故新建必须以有效基底起步。
+    只在目标段无 dict 形态 `litellm_kwargs` 时被调用（`_apply_allowed_openai_params` 的新建分支），
+    此时两条继承路径的基底都落到主 llm 段：继承分支（`model=""`）本就取主段；独立 model 分支自身缺
+    kwargs 也回落主段（`get_llm_config`：`if not lightrag_llm.get("litellm_kwargs"): = llm[...]`）。
+    深拷贝：两段绝不共享对象——写 lightrag 段的 allowed 不得顺手污染主段。
+    目标段已有 kwargs 时不走这里（原合并，用户在该段的显式配置不被顶回来）。
+    """
+    base = (data.get("llm") or {}).get("litellm_kwargs")
+    return copy.deepcopy(base) if isinstance(base, dict) else {}
+
+
+def _apply_allowed_openai_params(data: dict, section: dict, *, sendable: bool) -> None:
     """同次维护 litellm_kwargs.allowed_openai_params（规则钉死，不整数组覆盖用户其它项）。
 
     - sendable（json_schema/json_object）→ 必须含 "response_format"：已有列表去重追加
-      （保留用户其它项与顺序），无列表/无 kwargs 则创建 ["response_format"]；
+      （保留用户其它项与顺序）；该段无 kwargs 时**以主段 kwargs 深拷贝为基底**新建
+      （见 `_effective_kwargs`：稀疏 dict 会被继承分支整段替换而遮蔽主段 thinking 等键），
+      再挂上 ["response_format"]；
     - 非 sendable（prompt_only）→ **只**移除 "response_format"，其它项与顺序保留；
-      列表因此为空则删除该键（不写空数组）。
+      列表因此为空则删除该键（不写空数组，也不为此新建/注入 kwargs）。
     """
     kwargs = section.get("litellm_kwargs")
-    existing = kwargs.get("allowed_openai_params") if isinstance(kwargs, dict) else None
+    own = kwargs if isinstance(kwargs, dict) and kwargs else None
+    # 空 dict 视同「本段没有 kwargs」（照 get_llm_config 的真值判定：not litellm_kwargs → 回落主段），
+    # 否则在其上挂 allowed 就得到稀疏 dict，经继承分支整段替换照样遮蔽主段 thinking
+    existing = own.get("allowed_openai_params") if own else None
 
     if sendable:
         items = list(existing) if isinstance(existing, list) else []
         if RESPONSE_FORMAT_PARAM not in items:
             items.append(RESPONSE_FORMAT_PARAM)
-        if not isinstance(kwargs, dict):
-            kwargs = {}
-            section["litellm_kwargs"] = kwargs
-        kwargs["allowed_openai_params"] = items
+        if own:
+            own["allowed_openai_params"] = items
+        else:
+            base = _effective_kwargs(data)
+            base["allowed_openai_params"] = items
+            section["litellm_kwargs"] = base
         return
 
-    if not isinstance(kwargs, dict) or not isinstance(existing, list):
-        return  # 无列表可清（kwargs 不存在或本就非列表）→ 不动
+    if not own or not isinstance(existing, list):
+        return  # 无列表可清（kwargs 不存在/空/本就非列表）→ 不动
     kept = [x for x in existing if x != RESPONSE_FORMAT_PARAM]
     if kept:
-        kwargs["allowed_openai_params"] = kept
+        own["allowed_openai_params"] = kept
     else:
-        kwargs.pop("allowed_openai_params", None)
+        own.pop("allowed_openai_params", None)
 
 
 def write_response_format_mode(
@@ -220,7 +244,7 @@ def write_response_format_mode(
     merged["probed_at"] = datetime.now().isoformat(timespec="seconds")
     section["capabilities"] = merged
 
-    _apply_allowed_openai_params(section, sendable=mode in SENDABLE_MODES)
+    _apply_allowed_openai_params(data, section, sendable=mode in SENDABLE_MODES)
 
     if not _atomic_write_json(path, data):
         return False  # 主配置写失败 → 不同步命名配置（同 model_probe 写纪律）
