@@ -257,9 +257,9 @@ class TestLlmModelFunc:
 
         from agent.generic.litellm_adapter import LiteLLMSession, MockResponse
 
-        # 新逻辑 _resolve_response_format 按 litellm_kwargs.response_format_mode 决定
-        # 构造哪种 response_format。mock_llm_config（fixture）不含 litellm_kwargs，
-        # 这里给 patch 返回值补上 response_format_mode=json_schema，确保走 json_schema 档。
+        # _resolve_response_format 只读段内 capabilities（model + api_base 双绑）。
+        # 档位绑到 fixture 的连接（gpt-4o / https://api.openai.com/v1）才生效；
+        # 旧 litellm_kwargs.response_format_mode 已失效，不能再用作档位来源。
         mock_response = MockResponse(thinking=None, content='{"high_level_keywords": ["test"], "low_level_keywords": ["unit"]}', tool_calls=[], raw='{"high_level_keywords": ["test"], "low_level_keywords": ["unit"]}')
 
         captured_response_format = None
@@ -270,11 +270,16 @@ class TestLlmModelFunc:
             yield mock_response.content
             return mock_response
 
-        mock_config_with_mode = {
+        mock_config_with_caps = {
             **mock_llm_config,
-            "litellm_kwargs": {"response_format_mode": "json_schema"},
+            "capabilities": {
+                "model": mock_llm_config["model"],
+                "api_base": mock_llm_config["apibase"],
+                "response_format_mode": "json_schema",
+                "probed_at": "2026-12-14T00:00:00",
+            },
         }
-        with patch("niu_api.llm_proxy.get_llm_config", return_value=mock_config_with_mode):
+        with patch("niu_api.llm_proxy.get_llm_config", return_value=mock_config_with_caps):
             with patch.object(LiteLLMSession, "chat", side_effect=mock_chat_generator):
                 from niu_api.internal.lightrag_manager import _build_llm_model_func
 

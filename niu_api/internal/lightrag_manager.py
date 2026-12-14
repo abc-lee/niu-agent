@@ -36,6 +36,11 @@ from typing import Any
 from loguru import logger
 
 from niu_api.internal.region_manager import FLOOR_WEIGHT
+from niu_api.internal.response_format_mode_store import (
+    MODE_JSON_OBJECT,
+    MODE_JSON_SCHEMA,
+    read_response_format_mode,
+)
 
 # ============== LLM 门控状态（lifespan 启动门控） ==============
 
@@ -162,44 +167,38 @@ def _build_keyword_extraction_response_format() -> dict:
 
 
 def _resolve_response_format(config: dict) -> dict | None:
-    """根据 litellm_kwargs.response_format_mode 决定构造哪种 response_format。
+    """按段内 capabilities.response_format_mode（探测档位）决定构造哪种 response_format。
 
     返回值：
     - {"type": "json_schema", "json_schema": {...strict...}}: 最强档，schema 严格匹配
     - {"type": "json_object"}: 中等档，仅约束合法 JSON
     - None: 最弱档，prompt-only + json_repair 客户端容错
 
-    本函数无副作用，不修改 config。response_format_mode 字段在 _llm_model_func
+    档位唯一来源是 capabilities（唯一写入点 `write_response_format_mode`），并按
+    model + api_base 双绑核对（`read_response_format_mode`）：换了模型或换了网关即判废
+    → None。旧 `litellm_kwargs.response_format_mode` 与旧 `allowed_openai_params`
+    兼容升级分支都已失效——前者会随 litellm_kwargs 透传给 provider，后者只是 provider 侧
+    放行清单，两者都不能证明「当前这台网关 + 当前这个模型」真的支持格式化输出。
+
+    本函数无副作用，不修改 config。历史遗留的 response_format_mode 字段在 _llm_model_func
     内通过 _strip_response_format_mode 单独剔除，避免透传给 LiteLLM provider
     （response_format_mode 是项目自定义字段，不是 OpenAI 标准也不是 LiteLLM
     认识的字段）。
 
-    配置优先级：
-    1. response_format_mode 字段（探测结果，权威）
-    2. allowed_openai_params 含 "response_format"（旧版本兼容，默认 json_schema 档）
-    3. 都没有 → None（保守降级，未探测过）
-
     Why: OpenAI response_format.type 有 3 档（json_schema/json_object/无），
-    不同厂商支持档位不同。探测端点按 json_schema → json_object → prompt_only
-    递进测试，结果写入 response_format_mode。本函数运行时读出来决定构造哪种。
-
-    真实环境验证（2026-07-19）：
-    - 豆包 Coding Plan：网关 400 拒绝 response_format → 探测后 mode=prompt_only
-    - GLM：网关接受但模型输出漂移 → 探测后 mode=prompt_only
-    - OpenAI：真正支持 → 探测后 mode=json_schema
+    不同厂商支持档位不同。后台探测按 json_schema → json_object → prompt_only 递进测试，
+    只有成功才把档位写进该段 capabilities（保存不被探测阻断）。本函数运行时读出来决定
+    构造哪种；未探测过 / 绑的模型或网关不符 → 保守降级 prompt-only。
     """
-    litellm_kwargs = config.get("litellm_kwargs") or {}
-    mode = litellm_kwargs.get("response_format_mode")
-    if mode == "json_schema":
+    mode = read_response_format_mode(
+        config.get("capabilities") or {},
+        config.get("model", ""),
+        config.get("apibase", ""),
+    )
+    if mode == MODE_JSON_SCHEMA:
         return _build_keyword_extraction_response_format()
-    if mode == "json_object":
+    if mode == MODE_JSON_OBJECT:
         return {"type": "json_object"}
-    if mode == "prompt_only":
-        return None
-    # 旧版本兼容：无 response_format_mode 但有 allowed_openai_params
-    allowed = litellm_kwargs.get("allowed_openai_params") or []
-    if "response_format" in allowed:
-        return _build_keyword_extraction_response_format()
     return None
 
 
@@ -215,8 +214,8 @@ def _strip_response_format_mode(config: dict) -> dict:
        tuple(sorted(config.get("litellm_kwargs", {}).items()))），影响缓存键
 
     本函数返回新 dict 不修改原 config（无副作用），调用方用返回值传给
-    _get_litellm_session。原 config 仍含 response_format_mode，下次 _resolve_response_format
-    调用仍能读到，但不再透传给 provider 也不参与 config_key。
+    _get_litellm_session。原 config 里该键保留（仅历史遗留；运行时档位已改读
+    capabilities），剔除只为它不进 provider 请求体、不参与 config_key。
 
     Why 不直接 pop：v4 曾用 pop 副作用修改 config，导致 keyword_extraction=True
     与 False 两种调用模式的 config_key 不一致，破坏 _get_litellm_session 缓存。
@@ -294,11 +293,8 @@ def _build_llm_model_func():
                 system_prompt = system_prompt + f"\n\n{static_part}\n\n{dynamic_part}"
 
         # 3. Handle keyword_extraction: 根据探测结果构造对应 response_format
-        # 探测由设置窗口"测试连接并保存"触发，按 json_schema → json_object → prompt_only
-        # 递进测试，结果写入 lightrag_llm.litellm_kwargs.response_format_mode。
-        # 真实环境验证（2026-07-19）：
-        # - 豆包 Coding Plan：网关 400 拒绝，探测后 mode=prompt_only
-        # - GLM：网关接受但模型输出漂移，探测后 mode=prompt_only
+        # 探测（按 json_schema → json_object → prompt_only 递进）是保存后的后台任务，
+        # 成功才把档位写进 lightrag_llm 段 capabilities（model + api_base 绑定）。
         # BadRequestError fallback 保留兜底（偶发 400 时仍走 prompt-only 重试）。
         config = get_llm_config(use_lightrag_config=True)
         response_format = None
