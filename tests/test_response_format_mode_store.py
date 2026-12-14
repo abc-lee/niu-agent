@@ -1,7 +1,8 @@
 """档位写入器/读取器（plan 2026-12-14-save-not-gated-by-probe T1）。
 
 覆盖：capabilities 合并写（deny/input 保留）、串模型守卫（expect_model/expect_api_base 与文件
-当前有效值不符 → 一律不写；缺绑定/非法档位/缺段同族）、
+当前有效值不符 → 一律不写；缺绑定/非法档位/缺段同族）、生效 (model, api_base) 与
+`get_llm_config` 逐条同源（lightrag.model="" 时 lightrag.apiBase 是孤儿值，交叉断言直接调它）、
 lightrag_llm.model="" 继承主 model 且写进 lightrag_llm 段、prompt_only 删档位键、
 原子写且不动其它段与命名合集、读侧 (model, api_base) 双绑判废、
 allowed_openai_params 维护（追加/只删 response_format/幂等）、llm_proxy 继承分支透传 capabilities。
@@ -150,6 +151,61 @@ def test_write_proceeds_when_expect_matches_config(tmp_path):
     ) == "json_object"
     assert "capabilities" not in data["llm"]
     assert "litellm_kwargs" not in data["llm"], "另一段不得被顺手写出 kwargs"
+
+
+def test_effective_api_base_follows_inherited_main_section(tmp_path, monkeypatch):
+    """承载性缺陷（fix2）：`lightrag_llm.model=""` 但 `lightrag_llm.apiBase` 非空时，
+    生效连接必须与运行时真值同源的**主段** apiBase（get_llm_config 继承分支不读 lightrag.apiBase）——
+    否则档位绑的网关读侧永远判废，且 T4 传 expect_api_base=cfg["apibase"] 每次误拒。
+
+    交叉断言直接调 `get_llm_config`，不复制其逻辑。
+    """
+    import niu_api.config as niu_config
+    from niu_api.llm_proxy import get_llm_config
+
+    cfg = {
+        "llm": {"model": "main-m", "apiBase": "https://main/v1", "apiKey": "k", "type": "openai"},
+        "lightrag_llm": {"model": "", "apiBase": "https://orphan/v1"},
+    }
+    path = tmp_path / "user-config.json"
+    path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(niu_config, "CONFIG_PATH", str(path))
+
+    runtime = get_llm_config(use_lightrag_config=True)
+    assert runtime["model"] == "main-m" and runtime["apibase"] == "https://main/v1", \
+        "运行时真值：lightrag.apiBase 是孤儿值"
+
+    # T4 式调用（expect_* 取自运行时真值）⇒ 不得误拒；绑定即运行时 apibase
+    assert write_response_format_mode(
+        "json_schema", lightrag=True, config_path=path,
+        expect_model=runtime["model"], expect_api_base=runtime["apibase"],
+    ) is True
+    caps = _read(path)["lightrag_llm"]["capabilities"]
+    assert caps["model"] == "main-m" and caps["api_base"] == "https://main/v1"
+
+    # 写完立刻按运行时真值读得到（写侧绑定与运行时同源）
+    got = get_llm_config(use_lightrag_config=True)
+    assert read_response_format_mode(got.get("capabilities") or {}, got["model"], got["apibase"]) == "json_schema"
+
+    # 拿 lightrag 段孤儿 apiBase 当 expect（≠ 运行时真值）→ 守卫拦下，已写内容不动
+    assert write_response_format_mode(
+        "json_object", lightrag=True, config_path=path,
+        expect_model="main-m", expect_api_base="https://orphan/v1",
+    ) is False
+    after = _read(path)["lightrag_llm"]["capabilities"]
+    assert after["api_base"] == "https://main/v1" and after["response_format_mode"] == "json_schema"
+
+    # 独立 model 段：该分支 apiBase 生效（与 llm_proxy 独立分支继承规则一致）
+    cfg["lightrag_llm"]["model"] = "own-m"
+    path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    runtime = get_llm_config(use_lightrag_config=True)
+    assert runtime["model"] == "own-m" and runtime["apibase"] == "https://orphan/v1"
+    assert write_response_format_mode(
+        "json_object", lightrag=True, config_path=path,
+        expect_model=runtime["model"], expect_api_base=runtime["apibase"],
+    ) is True
+    caps = _read(path)["lightrag_llm"]["capabilities"]
+    assert caps["model"] == "own-m" and caps["api_base"] == "https://orphan/v1"
 
 
 def test_write_lightrag_inherits_main_model(tmp_path):

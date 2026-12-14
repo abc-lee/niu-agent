@@ -87,15 +87,23 @@ def _sync_named_config_snapshot(name: str, user_data: dict) -> None:
 
 
 def _effective_connection(data: dict, section: dict, lightrag: bool) -> tuple[str, str]:
-    """段内有效 (model, api_base)：lightrag_llm 段留空即回落主 llm 段（与 get_llm_config
-    继承语义、compat `_inject_persisted_capabilities` 绑定判定一致）。"""
+    """段内有效 (model, api_base)——与 `get_llm_config(use_lightrag_config=True)` 逐条同语义。
+
+    lightrag 段两分支的继承规则不对称（llm_proxy.py `get_llm_config`）：
+    - 有独立 model → `llm = lightrag_llm`，该段 apiBase 生效（留空才回落主段）；
+    - 无独立 model（model=""）→ `llm = dict(llm)` 走**主段**，该分支根本不读 lightrag_llm.apiBase，
+      连 lightrag_llm.apiBase 非空也是孤儿值。
+    故生效 model 来自主段时，api_base 必须同样取主段——否则档位绑的网关与运行时 `config["apibase"]`
+    不同源：写侧绑定永远读不到（读侧 apibase 判废），且 T4 传 `expect_api_base=cfg["apibase"]`
+    （主段真值）会被守卫每次误拒。compat `_inject_persisted_capabilities` 的绑定判定同源。
+    """
     main = data.get("llm") or {}
-    model = section.get("model") or ""
-    api_base = section.get("apiBase") or ""
-    if lightrag:
-        model = model or (main.get("model") or "")
-        api_base = api_base or (main.get("apiBase") or "")
-    return model, api_base
+    if not lightrag:
+        return section.get("model") or "", section.get("apiBase") or ""
+    own_model = section.get("model") or ""
+    if own_model:
+        return own_model, section.get("apiBase") or (main.get("apiBase") or "")
+    return main.get("model") or "", main.get("apiBase") or ""
 
 
 def _apply_allowed_openai_params(section: dict, *, sendable: bool) -> None:
@@ -152,8 +160,10 @@ def write_response_format_mode(
 
     不写并返回 False 的情况：mode 不在取值域 / 文件缺失或 JSON 损坏 / 顶层或目标段非对象 /
     段内无有效 model（缺模型绑定——档位无从绑定模型，读侧必然判废，照 plan「失败/超时/缺模型绑定
-    一律不写」）/ expect_* 与文件当前有效值不符。有效 model 计算同 `_write_param_deny`：
-    lightrag_llm.model 空 → 回落主 llm.model。
+    一律不写」）/ expect_* 与文件当前有效值不符。有效 (model, api_base) 计算照
+    `get_llm_config`（`_effective_connection`）：lightrag_llm 段有独立 model → 用该段
+    model/apiBase（apiBase 留空才回落主段）；无独立 model → 两者都取主 llm 段（该继承分支
+    不读 lightrag_llm.apiBase）。
 
     成功写盘（原子）后：llm.presetId 非空 → 同步命名配置快照；主配置写失败 → 不同步（防分叉）。
     永不抛。
