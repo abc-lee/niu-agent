@@ -12,6 +12,7 @@ const url = require('url');
 const http = require('http');
 const { loadNamedConfigs } = require('./lib/named-configs.js');
 const { saveConfigAndCollection } = require('./lib/save-config.js');
+const { triggerBackgroundProbe } = require('./lib/probe-trigger.js');
 require('./mini-blur-driver'); // 磨砂模糊驱动层（T2 新增，自解析窗口，main.js 零其他改动）
 
 const WINDOW_MODE = process.env.NIU_WINDOW || 'assistant';
@@ -1890,6 +1891,15 @@ ipcMain.handle('probe-response-format', async (event, config) => {
   } catch (e) {
     return { result: 'probe_failed', reason: String(e), mode: null, raw_response: '' };
   }
+});
+
+// 后台探测触发（fire-and-forget）：POST /api/probe-response-format-bg（Task 4 端点）。
+// 保存先行——本 IPC 只触发不等待结果，永不 reject（后端不可达/超时都不得炸渲染层）。
+ipcMain.handle('trigger-background-probe', (event, params) => {
+  const opts = (params && typeof params === 'object') ? params : {};
+  return triggerBackgroundProbe(process.env.NIU_API_PORT || 9876, {
+    timeoutMs: Number(opts.timeoutMs) || 5000
+  });
 });
 
 // 能力探测档案路径：~/.niu/model_capabilities.json（与 niu_api/model_probe.py
