@@ -933,6 +933,19 @@ LLM 配置由两个文件组成：`~/.niu/config/user-config.json`（**主**，�
 
 机制细节、配置字段、主 Agent 自主探测方法（`code_run` 跑 `niu_api.model_probe.probe`，三个环境统一、无需脚本文件）与排查指引详见《用户操作手册》1.2 LLM 配置的「参数约束（deny）」节。
 
+### 格式化输出档位（capabilities.response_format_mode）
+
+LightRAG 的 keyword_extraction 依赖 `response_format`。设置页保存**成功之后**，主进程 fire-and-forget 调 `POST /api/probe-response-format-bg`，后端读**已保存的有效配置**（`get_llm_config(use_lightrag_config=True)`——lightrag 继承与独立入库模型都由它处理）做一次有界探测：合作式两档递进（`json_schema` strict → `json_object`），每档采样 2 次、单次 `max_tokens=1024`、整次墙钟预算 20 秒、探测期零重试（不 sleep 重发、不并发第二条请求）。
+
+- **保存不被探测阻断**：设置页保存的唯一门是连通性测试（`hi`，生产同参）——探测端点不可达、超时、失败一律静默，配置已落盘、不回滚、不向用户报错。
+- **档位只存 `capabilities`**：只有判出 `json_schema` / `json_object` 才写 `lightrag_llm.capabilities.response_format_mode`（原子写 + 该段 `model`/`api_base`/`probed_at` 同写 + 命名配置快照同步）。判不出可发送档位（含降级链落到 prompt_only）、超时与异常**一律不写**——既有档位原样保留，一次瞬时失败不会清掉已验证档位。
+- **model + api_base 双绑生效**：运行时 `_resolve_response_format` 只读 `capabilities.response_format_mode`，并与当前有效 `model`/`api_base` 逐条核对，任一变化即判废 → 回落 `prompt_only`（提示词要求 JSON + `json_repair` 客户端容错）。换模型/换网关即自动失效，无需手工清理。
+- **串模型守卫**：探测起点记下 `(model, api_base)`，写盘前与文件当前有效值再比对；单次探测实测可达数十秒，期间用户换模型/网关则不写（A 模型的结论不绑到 B 配置）。
+- **旧字段已不生效**：手动改 `litellm_kwargs.response_format_mode` 不再影响出站请求——该键只在 `_llm_model_func` 读取层被 `_strip_response_format_mode` 剔除，防止作为项目自定义字段透传给 provider；`litellm_kwargs.allowed_openai_params` 由写入器随档位维护。
+- **慢模型**：20 秒预算内通常测不出档位 → 保持既有档位（从未探测过即 `prompt_only`），入库照常走 prompt-only 兜底；模型变快后重新保存一次即可升档。
+
+字段形态：`capabilities = {…原键…, "model": 有效 model, "api_base": 有效 api_base, "response_format_mode": "json_schema"|"json_object", "probed_at": ISO}`；`prompt_only` 不落档位键。用户可见说明与典型场景见《用户操作手册》1.2 的「格式化输出（response_format）能力自动探测」节。
+
 ## 视觉能力
 
 Niu 的视觉能力 = `vision-server` 的三个工具（均 static 直挂主 Agent，无需 disk 发现）：`list_targets` 列可截目标 + `screenshot` 截图（返回**纯文件路径** + 尺寸元数据，不返回图标记）+ `analyze_image(image_path, question)` 识图——**带提示词**把图片送进一个有视觉能力的模型、返回**文字答案**。工具内部自选模型：**主模型优先**（主模型探测出视觉 → 用主模型；否则用 `vision_llm` 段的第三方视觉模型；皆无 → 明确错误含配置指引）。两层结构：主模型视觉探测（决定 `analyze_image` 能否走主模型）→ 第三方视觉模型配置（`vision_llm` 段）。

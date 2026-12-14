@@ -45,7 +45,7 @@ Niu 的模型配置以**设置窗口**为权威入口（`/setup` 命令或托盘
 
 1. **基础字段**（预设 / API Key / 地址 / 模型 / 类型 / 输出上限 max_tokens）：决定"用哪个模型"。模型名**大小写敏感**（如 zen/go 包月端点 `MiMo-V2.5` 大写 → 401，须全小写 `mimo-v2.5`）。`max_tokens` 缺省不传（服务端默认），长回复被截断时调大——见字段说明表。
 2. **能力探测档案**（`~/.niu/model_capabilities.json`）：决定"这个模型支持哪些推理深度档位"。设置窗口"探测能力"按钮按**生产同参**（当前场景的 thinking 配置）实测模型真实支持的值域，写入档案后驱动推理深度下拉框——**只显示模型实际支持的档位**。档案键 = `apiBase|model|llm` / `apiBase|model|lightrag`；换模型/换服务商后旧档案不适用，**必须重新探测**。
-3. **测试连接并保存**（testAndSave）：最后把关。先测连通性，再自动探测 response_format 能力（3 档递进），全程真实 LLM + 生产同参；参数组合无效（如推理深度档位与思考链状态不兼容）报"参数组合无效"**阻断保存**。全通过才写入配置文件。
+3. **测试连接并保存**（testAndSave）：保存先行。程序先真实发一条 `hi` 测连通性（生产同参），通过即**立即写入配置文件**——格式化输出能力探测**不参与保存判定**，探测慢、超时或端点不可达都不影响保存结果。保存成功后由主进程单向后台上报一次格式化输出探测，只有探测成功才有结论写进该段 `capabilities`（见下文"格式化输出（response_format）能力自动探测"）。
 
 参数送达通道：`reasoning_effort` / `thinking` 必须走 `extra_body` 注入（litellm 白名单会静默丢弃顶层参数——"测试通过但请求体没带参数"的假象根因，见《故障排查手册》1.7.2）。
 
@@ -156,33 +156,36 @@ LLM 配置由两个文件组成：
 
 **格式化输出（response_format）能力自动探测**
 
-设置窗口"测试连接并保存"按钮在测试通过后，会自动追加一次格式化输出能力探测，按 3 档递进调用真实 LLM，找出当前配置支持的最强档位：
+设置窗口"测试连接并保存"**保存成功之后**，主进程 fire-and-forget 调 `POST /api/probe-response-format-bg`，后端随即对**已保存的有效配置**跑一次有界探测——`lightrag_llm.model` 为空即继承主段，配了独立入库模型则用该段自己的连接，探测对象与运行时对象同源，前端不拼装任何参数。探测结论不回灌保存流程：保存早已落盘，探测失败/超时不会回滚配置、也不会给用户报错。
+
+探测找出当前配置支持的最强**可发送**档位：
 
 | 档位 | response_format.type | 约束 | 典型支持厂商 |
 |------|---------------------|------|--------------|
 | Tier 1（最强） | `json_schema` strict | 输出严格匹配 schema | OpenAI 真正支持 |
 | Tier 2（中等） | `json_object` | 输出合法 JSON，不约束字段 | OpenAI、DeepSeek |
-| Tier 3（最弱） | 无 response_format | prompt + `json_repair` 客户端容错 | 所有厂商兜底 |
+| Tier 3（最弱，兜底） | 无 response_format | prompt + `json_repair` 客户端容错 | 所有厂商兜底——**不写档位** |
 
-**探测流程**：从 Tier 1 开始测，失败则降级测 Tier 2，再失败则定为 Tier 3。每档失败条件：
-- `param_conflict`：LiteLLM 抛 400 且错误文案含 `reasoning_effort`/`combination`（参数组合无效，如推理深度档位与思考链状态不兼容）——探测立即失败并**阻断保存**，提示"参数组合无效"，请调整思考链/推理深度档位后重试
+**探测流程**：从 Tier 1 开始测，失败则降级测 Tier 2，两档都不过即判为 Tier 3（兜底语义）。每档失败条件：
+- `param_conflict`：LiteLLM 抛 400 且错误文案含 `reasoning_effort`/`combination`（参数组合无效，如推理深度档位与思考链状态不兼容）——只判该档不支持并降级，**不阻断保存**
 - `model_rejected`：LiteLLM 抛 `BadRequestError`/`UnsupportedParamsError`（模型/网关 4xx 拒绝，如豆包 Coding Plan）
 - `gateway_blocked`：网关返回 200 但响应非合法 JSON（网关接受参数但模型输出漂移，如 GLM xopglm5）
 
-探测采用三次采样 + 冲突式设计：
-- 三次采样全过才升档，任何一次失败立即降级——防 flaky 网关（豆包 Coding
-  Plan 行为非确定：同一请求多次采样结果不稳定，有时执行、有时静默
-  忽略）碰巧命中执行窗口期误判支持
-- 冲突式设计：schema 强制要求 `{"verdict": "SCHEMA_ENFORCED"}`，prompt
-  却要求模型写普通英文句子且禁止输出 JSON——只有 schema 战胜 prompt
-  （输出被强制为 schema JSON）才判定真支持，模型跟随 prompt 输出普通
-  文本即判定网关静默忽略
-- 限流单独处理：RateLimitError 不计失败，sleep 后重试本次采样（指数
-  退避 5s→10s→20s→40s→80s，最多 5 次），直到返回非限流结果才判定
+**预算与采样**：每档采样 2 次，全过才升档，任何一次失败立即降级——防 flaky 网关（豆包 Coding
+Plan 行为非确定：同一请求多次采样结果不稳定，有时执行、有时静默忽略）碰巧命中执行窗口期误判支持。单次请求 `max_tokens=1024`（只要一条短 JSON，不被思考链吃光预算）；整次探测墙钟预算 **20 秒**，到点立即超时收尾；**探测期零重试**——限流、超时都只算该次采样失败，不 sleep 重发、不并发出第二条请求。
 
-**写入配置**：
-- `lightrag_llm.litellm_kwargs.response_format_mode`：`"json_schema"` / `"json_object"` / `"prompt_only"`
-- `lightrag_llm.litellm_kwargs.allowed_openai_params`：前两档 `["response_format"]`，prompt_only 档 `[]`（双写兼容旧逻辑）
+**冲突式设计**：schema 强制要求 `{"verdict": "SCHEMA_ENFORCED"}`，prompt
+却要求模型写普通英文句子且禁止输出 JSON——只有 schema 战胜 prompt
+（输出被强制为 schema JSON）才判定真支持；模型跟随 prompt 输出普通
+文本即判定网关静默忽略，该档失败。
+
+**写入配置**（档位唯一写入点：原子写 + 命名配置快照同步）：
+- `lightrag_llm.capabilities.response_format_mode`：`"json_schema"` / `"json_object"`
+- 同一 `capabilities` 对象里同时记 `model` / `api_base` / `probed_at`——档位与**探测时的模型和网关**绑定
+- **只有判出上面两档才写**；超时、网络异常、4xx、限流、只判到 Tier 3 兜底——**一律不写**，既有档位原样保留（一次瞬时失败不会把你已验证的档位清掉）
+- `lightrag_llm.litellm_kwargs.allowed_openai_params` 由写入器随档位维护；`lightrag_llm.litellm_kwargs.response_format_mode` 是旧字段，**已不再生效**（读取层会剔除它，防止作为自定义字段透传给服务商）
+
+**生效条件（model + api_base 双绑）**：运行时只读 `capabilities.response_format_mode`，并与当前有效 `model`、`api_base` 逐条核对——**两者都没变才生效**；任一变化即判废，回落 Tier 3（prompt_only：提示词要求 JSON + `json_repair` 容错）。所以换模型/换服务商后旧档位自动失效，无需手工清理。
 
 **典型场景**：
 - 豆包 Coding Plan 端点（`/api/coding/v3`，model=`ark-code-latest`）：
@@ -192,15 +195,16 @@ LLM 配置由两个文件组成：
 - GLM 端点（`maas-coding-api.cn-huabei-1.xf-yun.com/v2`，model=`xopglm5`）：网关接受但模型输出漂移，探测结果 `prompt_only`
 - OpenAI 官方：探测结果 `json_schema`
 
-**字段缺失后的来源**：启动时不再自动探测；设置页「测试连接并保存」链路会对非自定义 LightRAG 配置执行一次 `response_format` 探测并写入 `response_format_mode`（探测失败则阻断保存）。从未打开设置页保存过的旧配置保持缺键 → 运行时按 `prompt_only` 处理。
+**字段缺失后的来源**：启动时不探测；从未在设置页保存过的旧配置保持缺键 → 运行时按 `prompt_only` 处理。后台探测拿不到可发送档位时也不补键，同样按 `prompt_only` 走。
 
-**手动覆盖**：关闭程序后手动编辑 `~/.niu/config/user-config.json` 的 `lightrag_llm.litellm_kwargs.response_format_mode`。下次设置窗口测试保存会覆盖手动值。
+**手动改档位已不生效**：手动编辑 `~/.niu/config/user-config.json` 的 `lightrag_llm.litellm_kwargs.response_format_mode` **不再影响出站请求**（旧字段只在读取层被剔除）。要让档位变化，回设置页保存一次、由后台探测重新写入；直接改 `capabilities.response_format_mode` 属于伪造"已验证"结论，还必须同时写对 `model`/`api_base` 绑定，不推荐。
 
 **注意**：
-- 探测调用会消耗约 100-200 token（最坏情况测到 Tier 2）。仅"测试连接并保存"按钮触发，启动与后台均不探测。
+- 探测调用会消耗约 200-400 token（两档各 2 次采样）。仅在"测试连接并保存"**保存成功之后**触发一次，启动与其它后台路径均不探测。
+- 探测固定 20 秒预算，慢模型/思考链模型通常测不出档位 → 保持既有档位（从未探测过即 `prompt_only`），入库照常工作（走 Tier 3 兜底）；等该模型响应变快后重新保存一次即可升档。
 - 探测独立于启动时的 LLM 连通性测试（启动探测只发 `hi` 判连通，两套判定互不复用），不影响启动速度。
 
-> **重要**：LightRAG 的 keyword_extraction 依赖 `response_format`，必须使用标准端点。如果误用 Coding Plan 端点，"格式化输出能力自动探测"会识别为 `prompt_only` 档位并写入配置，运行时 LightRAG 直接走 prompt-only 路径（不再每次发无效请求触发 400 后 fallback）。详见上方"格式化输出（response_format）能力自动探测"小节。
+> **重要**：LightRAG 的 keyword_extraction 依赖 `response_format`，必须使用标准端点。如果误用 Coding Plan 端点，后台探测判不出可发送档位（不写档位、也不清旧档位），运行时 LightRAG 直接走 prompt-only 路径（不再每次发无效请求触发 400 后 fallback）。详见上方"格式化输出（response_format）能力自动探测"小节。
 
 **火山方舟深度思考模型 + 工具调用配置**（重要）：
 
@@ -417,7 +421,7 @@ LightRAG 入库（实体提取、关系构建）使用与主 Agent 独立的 LLM
 3. **探测能力**：点"探测能力（对话模型）"按钮——探测完成后推理深度下拉只显示该模型**实际支持**的档位。入库段若继承主模型（`lightrag_llm.model` 为空，默认），探测主 llm 会自动填充入库段，无需单独探测。
 4. **选档位**：llm 段按对话需求选（深度思考选 high，速度优先选 low/medium）；入库段按知识图谱质量选——见上文"reasoning_effort 配置与测试指南"实测数据（能力强的模型 none/low 即可高质量提取，**不要盲目 high**；不同模型差异大，以探测档案为准）。
 4.5 **输出上限（可选）**：长回复被截断（回复不完整/报告断尾，或日志 `finish_reason=length`）时，引导用户在"输出上限 (max_tokens)"填入更大值（如 `8192`/`16384`），再点"测试连接并保存"——测试会顺带校验该值合法性（非法值服务端 400 阻断）。思考链模型尤其注意：thinking 与正文共享该预算。
-5. **测试连接并保存**：点按钮——程序自动测连通性 + response_format 能力 + 参数组合校验 + max_tokens 合法性，全部通过才保存。若报"参数组合无效"，回到第 3-4 步调整档位/思考链后重试。
+5. **测试连接并保存**：点按钮——程序发一条真实 `hi` 测连通性（生产同参，顺带校验 `max_tokens` 等参数合法性），通过即**立即保存**；保存后后台再跑一次格式化输出能力探测，结论写进配置 `capabilities`（不阻断保存、失败静默，20 秒内结束）。若连通性测试报错（401/400/超时），按提示回第 2 步检查地址/Key/模型名后重试。
 6. **验证效果**：入库一个文档，按上文"入库质量检查方法"检查日志确认提取质量；对话侧直接发消息观察回复。
 
 > **边界**：仅当用户明确要求"帮我直接改配置文件"、或设置窗口不可用（如后端异常）时，才允许 Agent 手动修改 `user-config.json`——修改后必须告知用户回设置窗口"测试连接并保存"做一次校验。
@@ -478,7 +482,7 @@ print(prof.get("reasoning_effort"))               # supported / unsupported 档�
 1. **探测（deny 生产者）**：「探测能力」流程**最前面**含「参数可用性段」——用**当前实际会发送的参数组合**发一条真实请求；400 且能定位到具体被拒参数 → 写入该段 `capabilities.deny`，移除该参数重试，直至通过（累积移除，最坏 ≤8 次请求，总耗时视你的机器与网络而定）
    - 候选参数（**白名单** 7 项）：`temperature` / `top_p` / `presence_penalty` / `frequency_penalty` / `seed` / `logit_bias` / `max_tokens`
    - 候选值 = **运行时实际发送值**（含提示词文档 frontmatter 的温度，如 `config/agents/niu.md` 的 `temperature: 0.6`）——与生产同源，"测的就是会发的"
-   - `response_format` **不在候选内**（该参数由既有三档探测治理：json_schema → json_object → prompt_only）
+   - `response_format` **不在候选内**（该参数由独立的格式化输出档位探测治理：json_schema → json_object → prompt_only 兜底，见 1.2「格式化输出（response_format）能力自动探测」）
    - 定位不出具体参数的 400（网关泛化报错）→ **不写 deny**、保持旧值、探测状态 `failed`（不猜）
    - 探测段先于 `reasoning_effort` 值域扫描执行（否则该段失败会提前中断，deny 落不了盘）
 2. **存储**：`~/.niu/config/user-config.json` 对应段 `capabilities.deny: ["temperature", ...]`；`presetId` 非空时同步 upsert 命名配置合集（`llm-configs.json`）该条目快照
@@ -523,7 +527,7 @@ print(prof.get("reasoning_effort"))               # supported / unsupported 档�
 | 确认某参数是否已被 deny | 查 `~/.niu/config/user-config.json` 对应段 `capabilities.deny`；已列出则不会再发送该参数 |
 | 换了独立入库模型后文件入库报 400 | 该段未探测（见「两段独立」）——设置页没有入库段探测按钮，由主 Agent 用 `code_run` 跑 `niu_api.model_probe.probe(..., lightrag=True)` 探测该段 |
 | 换回原模型后参数又被拒 | 重探测该段（洗白机制） |
-| 白名单外参数被拒 | 不在自动处理范围（白名单设计）——`response_format` 见三档探测、`reasoning_effort`/`thinking` 见值域探测章节 |
+| 白名单外参数被拒 | 不在自动处理范围（白名单设计）——`response_format` 见「格式化输出档位探测」、`reasoning_effort`/`thinking` 见值域探测章节 |
 
 > **打包版无控制台窗口、日志不可见**——核对以上配置文件为准；终端启动运行时，每个会话首次过滤会打印 `[PARAM-DENY] deny 过滤生效 (model=...): removed=[...]`。
 
