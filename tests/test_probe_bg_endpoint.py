@@ -8,9 +8,11 @@ probe_timeout 既不写新档位也不降级既有档位、expect_model/expect_a
 禁真实 LLM：探测核心全程打桩，不发任何请求；配置读写全部走 tmp_path。
 """
 import asyncio
+import hashlib
 import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -28,12 +30,61 @@ MAIN_LLM = {
 }
 
 
-@pytest.fixture
+# 真实用户配置文件（本模块的硬门禁对象）：user-config.json + 命名快照 llm-configs.json
+_REAL_CONFIG_FILES = (
+    Path.home() / ".niu" / "config" / "user-config.json",
+    Path.home() / ".niu" / "config" / "llm-configs.json",
+)
+
+
+def _real_config_fingerprint() -> dict:
+    """真实配置的 (size, mtime_ns, sha256) 指纹；文件缺失记 None。"""
+    finger: dict = {}
+    for path in _REAL_CONFIG_FILES:
+        try:
+            raw = path.read_bytes()
+            finger[str(path)] = {
+                "size": len(raw),
+                "mtime_ns": path.stat().st_mtime_ns,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        except FileNotFoundError:
+            finger[str(path)] = None
+    return finger
+
+
+@pytest.fixture(scope="module", autouse=True)
+def real_user_config_untouched():
+    """模块级硬门禁：本文件跑前/跑后真实用户配置的 mtime + 内容哈希必须一致。
+
+    T4 数据事故（测试写进真实 ~/.niu/config，清理时误删用户既有键）的根治：
+    隔离一旦漏（写入器改了常量名、新增了未重定向的写盘路径、有人去掉 autouse），
+    这里直接红，而不是把伪造档位悄悄落到用户配置里。
+    """
+    before = _real_config_fingerprint()
+    yield
+    after = _real_config_fingerprint()
+    assert after == before, (
+        "测试改动了真实 ~/.niu/config —— 配置路径隔离失效：\n"
+        f"跑前: {before}\n跑后: {after}"
+    )
+
+
+@pytest.fixture(autouse=True)
 def tmp_config(monkeypatch, tmp_path):
-    """把 user-config.json 与档位写入器的路径常量重定向到 tmp_path（不碰真实 ~/.niu/config）。"""
+    """autouse：本模块每个用例都被强制重定向配置路径，不依赖"用例记得传 tmp_config"。
+
+    覆盖读侧（`niu_api.config.CONFIG_PATH`，`get_llm_config` 调用时取）与写侧
+    （`response_format_mode_store.USER_CONFIG_PATH` / `NAMED_CONFIGS_PATH`）——
+    写侧两个都必盖：档位写成功后还会同步命名快照。
+    """
     monkeypatch.setattr(niu_config, "CONFIG_PATH", str(tmp_path / "user-config.json"))
     monkeypatch.setattr(rf_store, "USER_CONFIG_PATH", tmp_path / "user-config.json")
     monkeypatch.setattr(rf_store, "NAMED_CONFIGS_PATH", tmp_path / "llm-configs.json")
+    # 自证：三处路径确已离开用户主目录（防常量改名后 setattr 打到不存在的属性）
+    assert str(niu_config.CONFIG_PATH).startswith(str(tmp_path))
+    assert str(rf_store.USER_CONFIG_PATH).startswith(str(tmp_path))
+    assert str(rf_store.NAMED_CONFIGS_PATH).startswith(str(tmp_path))
     return tmp_path
 
 
@@ -214,7 +265,7 @@ def test_bg_customized_section_also_updated(client, monkeypatch, tmp_config):
 def test_bg_returns_immediately(client, monkeypatch, tmp_config):
     """立即返回：探测要 1s，端点也必须 <0.5s 返回（保存不被探测阻断的前提）。
 
-    必须带 tmp_config：supported 结论会经真实写入器落盘，不隔离就写进用户真实配置。
+    supported 结论会经真实写入器落盘，故路径隔离靠 autouse 夹具兜住。
     """
     stub = _StubProbe(result="supported", mode="json_schema", delay=1.0)
     monkeypatch.setattr(compat, "probe_response_format_config", stub)
