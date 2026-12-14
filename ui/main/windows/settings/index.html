@@ -1333,7 +1333,10 @@
             return r;
           },
           triggerBackgroundProbe: () => window.electronAPI.triggerBackgroundProbe(),
-          setStatus,
+          // runSaveFlow 的成功分支单参调用 setStatus(msg)，而本页 setStatus(msg, cls) 会拼
+          // 'status ' + cls → 不兜底就会得到 class="status undefined"（样式丢失）。
+          // 兜底放在渲染层的 dep 适配器里，不改 lib/save-flow.js 的接口。
+          setStatus: (msg, kind) => setStatus(msg, kind || 'success'),
         }, { savePayload: { configName, formValues, probeResults: null, loadedNamedEntry } });
         if (out.saved) {
           testPassedInSession = true;
