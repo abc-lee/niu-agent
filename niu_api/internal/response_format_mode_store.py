@@ -32,6 +32,11 @@ VALID_MODES = SENDABLE_MODES + (MODE_PROMPT_ONLY,)
 MODE_KEY = "response_format_mode"
 RESPONSE_FORMAT_PARAM = "response_format"
 
+# 模型绑定键（终审 F3）：capabilities 里这些键是「某台模型」探测出的约束
+# （deny = 该模型拒绝的参数名，input = 该模型的视觉输入能力），换模型后不适用。
+# 写档重绑 model 前必须丢弃，否则 A 模型的约束被标成 B 的。
+CROSS_MODEL_KEYS = ("deny", "input")
+
 # 模块级路径常量（让测试 monkeypatch 生效，对齐 model_probe 同名常量模式）
 USER_CONFIG_PATH = Path.home() / ".niu" / "config" / "user-config.json"
 NAMED_CONFIGS_PATH = Path.home() / ".niu" / "config" / "llm-configs.json"
@@ -174,6 +179,8 @@ def write_response_format_mode(
     "response_format_mode": mode, "probed_at": ISO}`；prompt_only = 删除档位键（保留
     deny/input/probed_at）。目标段始终是 `lightrag`（True→lightrag_llm / False→llm）选中的段，
     不随继承漂到另一段。
+    **换模型则会丢弃模型绑定键**（`CROSS_MODEL_KEYS`：deny/input）——它们属于上一次探测的
+    那台模型，重绑 model 后留着会让新模型带着旧模型的约束出站；model 相同则保留。
 
     串模型守卫（照 `_write_param_deny` R2-B P1-b）：`expect_model`/`expect_api_base` = 本次探测
     实际连接的 (model, api_base)（调用方=T4 端点从其读到的 `get_llm_config` 结果带进来）。写盘前
@@ -235,6 +242,13 @@ def write_response_format_mode(
 
     caps = section.get("capabilities")
     merged = dict(caps) if isinstance(caps, dict) else {}
+    # 跨模型残留（终审 F3）：caps 里的 deny/input 绑的是**上一次探测的那台模型**，
+    # 本次写盘会把它重绑到 eff_model。型号变了（含主段换模型后继承分支有效 model 变化）
+    # → 旧约束一律丢弃；model 相同（同一模型重测）→ 原样保留。
+    old_model = merged.get("model")
+    if old_model and old_model != eff_model:
+        for key in CROSS_MODEL_KEYS:
+            merged.pop(key, None)
     if mode in SENDABLE_MODES:
         merged[MODE_KEY] = mode
     else:

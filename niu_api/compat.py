@@ -717,19 +717,31 @@ def _inject_persisted_capabilities(llm_config: dict, section: str = "llm") -> No
     （fail-closed）。表单 body 恒不含该键（config-merge.js 在保存时才继承，探测发生
     在保存前）——不补键则 deny 写入后 testAndSave 自 400 阻断保存、rf 探测恒发
     temperature=0.2 在 K3 下误判 model_rejected。
+
+    合并口径与 `get_llm_config(use_lightrag_config=True)` **同源**（终审 F2）：
+    继承分支（`lightrag_llm.model=""`，有效 model 来自主 llm）走共用
+    `merge_capabilities`（按键合并、deny 取并集）；独立 model 分支只取该段自身 caps
+    （模型不同，主段约束不适用）。只取该段 caps 会让探测会话丢掉主段 deny →
+    与运行时判定漂移。禁在本函数复制一份合并逻辑。
     """
     try:
         from pathlib import Path
         from niu_api.config import CONFIG_PATH
+        from niu_api.internal.capabilities_merge import merge_capabilities
         data = json.loads(Path(CONFIG_PATH).read_text(encoding="utf-8"))
-        sec = data.get(section) or {}
-        caps = sec.get("capabilities")
     except Exception:
         return
-    if not isinstance(caps, dict) and section == "lightrag_llm" and not sec.get("model"):
-        # lightrag_llm 段无独立 model → 有效 model 来自主 llm（与 get_llm_config 继承语义一致）
-        # → 对应段是 llm；否则回落场景恒发 temperature=0.2 在 K3 下误判 model_rejected
-        caps = (data.get("llm") or {}).get("capabilities")
+    if not isinstance(data, dict):
+        return
+    sec = data.get(section)
+    if not isinstance(sec, dict):
+        return
+    if section == "lightrag_llm" and not sec.get("model"):
+        caps = merge_capabilities(
+            (data.get("llm") or {}).get("capabilities"), sec.get("capabilities")
+        )
+    else:
+        caps = sec.get("capabilities")
     if not isinstance(caps, dict):
         return
     if caps.get("model") != llm_config.get("model"):

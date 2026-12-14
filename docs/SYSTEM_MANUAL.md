@@ -927,7 +927,9 @@ LLM 配置由两个文件组成：`~/.niu/config/user-config.json`（**主**，�
 
 **原则：只 deny 不改值**——程序只做确定性判断「这个参数被拒了 → 以后不发它」（模型用自身默认值），不解析"允许值是多少"。因此各处的温度调优值（主 Agent 0.6 / 子 Agent 0.2–0.3 / 知识图谱 0.2）**全部保留**，只对被拒的模型不发送。
 
-**两段独立（关键）**：`llm` 段与 `lightrag_llm` 段各自判定——**统一主模型**（`lightrag_llm.model` 为空，默认）时入库/脑区链路继承主段，探测主模型即覆盖；**入库段被主 Agent 自定义过**（判据同上文「知识图谱卡片变灰语义」：lightrag 侧非空且与主模型不一致——不限于 `model` 键，model 为空但其他非排除键不一致同样变灰）时设置页知识图谱卡片整容器变灰不可编辑（页面不探测、不保存该段）。注意 capabilities 接管比变灰更窄：**仅 `lightrag_llm.model` 非空**时入库链路才整体改用该段自己的 `capabilities`（model 为空则仍用主 `llm` 段）；该段参数约束由主 Agent 自行维护：`code_run` 调 `niu_api.model_probe.probe(..., lightrag=True)`，否则其 deny 不被过滤。`vision_llm` 段同理。
+**两段独立（关键）**：`llm` 段与 `lightrag_llm` 段各自判定——**统一主模型**（`lightrag_llm.model` 为空，默认）时入库/脑区链路继承主段，探测主模型即覆盖；**入库段被主 Agent 自定义过**（判据同上文「知识图谱卡片变灰语义」：lightrag 侧非空且与主模型不一致——不限于 `model` 键，model 为空但其他非排除键不一致同样变灰）时设置页知识图谱卡片整容器变灰不可编辑（页面不探测、不保存该段）。注意 capabilities 与变灰判据不同源：**仅 `lightrag_llm.model` 非空**时入库链路才整个改用该段自己的 `capabilities`，model 为空则按下文「capabilities 合并口径」与主段合并；该段参数约束由主 Agent 自行维护：`code_run` 调 `niu_api.model_probe.probe(..., lightrag=True)`，否则其 deny 不被过滤。`vision_llm` 段同理。
+
+**capabilities 合并口径（两段）**：`lightrag_llm.model` 为空（继承主模型）时，入库链路按 **key 合并**两段 capabilities——`deny` 取两段**并集**（两段各自命中的参数约束都继续生效），`response_format_mode` / `model` / `api_base` / `probed_at` 等档位与绑定键以 `lightrag_llm` 段为准（需与该段写入时的 model + api_base 绑定匹配），其余键缺则回落主段。`lightrag_llm.model` 非空（独立入库模型）时只用自己的 caps——模型不同，主段约束不适用。合并实现在 `niu_api/internal/capabilities_merge.py`，运行时（`get_llm_config`）与探测会话（`_inject_persisted_capabilities`）共用同一份。
 
 **换模型/服务商后必须重新探测**（旧模型的 deny 不适用新模型）；探测结果写 `~/.niu/config/user-config.json` 对应段 `capabilities.deny`，发送时由 `LiteLLMSession` 单点过滤（覆盖主对话、子 Agent、知识图谱、脑区、设置页测试保存全部出站），**无需重启**。
 

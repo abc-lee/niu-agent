@@ -58,6 +58,47 @@ def test_write_json_schema_keeps_existing_caps_keys(tmp_path):
     assert "response_format_mode" not in _read(path)["lightrag_llm"].get("litellm_kwargs", {})
 
 
+def test_write_drops_cross_model_deny_and_input(tmp_path):
+    """跨模型残留（终审 F3）：caps 里的 deny/input 是**上一台模型**探测出的约束——换模型后
+    重绑 model 必须丢弃，否则 A 的 deny 被标成 B 的（新模型带着旧模型约束出站）。"""
+    path = _cfg(tmp_path, {
+        "llm": {"model": "main-m", "apiBase": "https://gw/v1"},
+        "lightrag_llm": {
+            "model": "model-b",
+            "apiBase": "https://gw/v1",
+            "capabilities": {
+                "model": "model-a",
+                "api_base": "https://gw/v1",
+                "deny": ["temperature"],
+                "input": ["text"],
+                "probed_at": "2026-01-01T00:00:00",
+            },
+        },
+    })
+
+    assert write_response_format_mode("json_schema", lightrag=True, config_path=path) is True
+
+    caps = _read(path)["lightrag_llm"]["capabilities"]
+    assert "deny" not in caps, "A 模型的 deny 被重绑到 model-b"
+    assert "input" not in caps, "A 模型的 input 被重绑到 model-b"
+    assert caps["model"] == "model-b" and caps["api_base"] == "https://gw/v1"
+    assert caps["response_format_mode"] == "json_schema"
+
+    # model 相同（同一模型重测）→ 模型绑定键原样保留
+    path = _cfg(tmp_path, {
+        "llm": {"model": "main-m", "apiBase": "https://gw/v1"},
+        "lightrag_llm": {
+            "model": "model-b",
+            "apiBase": "https://gw/v1",
+            "capabilities": {"model": "model-b", "api_base": "https://gw/v1",
+                             "deny": ["temperature"], "input": ["text"]},
+        },
+    })
+    assert write_response_format_mode("json_schema", lightrag=True, config_path=path) is True
+    caps = _read(path)["lightrag_llm"]["capabilities"]
+    assert caps["deny"] == ["temperature"] and caps["input"] == ["text"]
+
+
 def test_write_skips_when_model_mismatch(tmp_path):
     """真·串模型守卫（fix1）：探测跑在 (model-a, gw-a)，写盘时文件已是 (model-b, gw-b)——
     异步窗口（读配置→探测 19–214s→写）内用户换了模型/网关 ⇒ A 的结论不得绑到新配置：

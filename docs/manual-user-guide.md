@@ -190,6 +190,7 @@ schema 要求的也正是这个对象（`required: ["verdict"]` + `enum: ["SCHEM
 **写入配置**（档位唯一写入点：原子写 + 命名配置快照同步）：
 - `lightrag_llm.capabilities.response_format_mode`：`"json_schema"` / `"json_object"`
 - 同一 `capabilities` 对象里同时记 `model` / `api_base` / `probed_at`——档位与**探测时的模型和网关**绑定
+- 若该段 `capabilities` 里留着**上一台模型**探测出的 `deny` / `input`（模型绑定键），换模型后写入档位时会一并丢弃——旧模型的约束不适用新模型，需要时重新探测
 - **只有判出上面两档才写**；超时、网络异常、4xx、限流、只判到 Tier 3 兜底——**一律不写**，既有档位原样保留（一次瞬时失败不会把你已验证的档位清掉）
 - `lightrag_llm.litellm_kwargs.allowed_openai_params` 由写入器随档位维护；`lightrag_llm.litellm_kwargs.response_format_mode` 是旧字段，**已不再生效**（读取层会剔除它，防止作为自定义字段透传给服务商）
 
@@ -198,9 +199,13 @@ schema 要求的也正是这个对象（`required: ["verdict"]` + `enum: ["SCHEM
 **典型场景**：
 - 豆包 Coding Plan 端点（`/api/coding/v3`，model=`ark-code-latest`）：
   网关行为非确定性（flaky），同一请求多次采样结果不稳定（有时执行
-  json_schema strict、有时静默忽略），多次采样足以碰到静默忽略行为 →
-  探测结果稳定 `prompt_only`
-- GLM 端点（`maas-coding-api.cn-huabei-1.xf-yun.com/v2`，model=`xopglm5`）：网关接受但模型输出漂移，探测结果 `prompt_only`
+  json_schema strict、有时静默忽略）。**注意这是历史上对抗式设计下的结论**：
+  当时提示词与 schema 相反，静默忽略时模型照提示词输出即判不通过，多次采样
+  才能判出档位。当前是合作式（提示词与 schema 同向），网关静默忽略 `response_format`
+  但模型照提示词输出了合法 JSON 时，该档会被判 **supported**（`_classify_probe_response_tier2`
+  已注明这一假阳性边界）；运行时靠 `BadRequestError → prompt-only` 重试兜底，不会因误判
+  而不可用
+- GLM 端点（`maas-coding-api.cn-huabei-1.xf-yun.com/v2`，model=`xopglm5`）：网关接受但模型输出漂移，档位常判不出（不写档位即维持既有档位）
 - OpenAI 官方：探测结果 `json_schema`
 
 **字段缺失后的来源**：启动时不探测；从未在设置页保存过的旧配置保持缺键 → 运行时按 `prompt_only` 处理。后台探测拿不到可发送档位时也不补键，同样按 `prompt_only` 走。

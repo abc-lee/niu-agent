@@ -20,6 +20,8 @@ from fastapi import APIRouter, HTTPException
 from loguru import logger
 from pydantic import BaseModel
 
+from niu_api.internal.capabilities_merge import merge_capabilities
+
 router = APIRouter(prefix="/llm/v1", tags=["llm-proxy"])
 
 
@@ -190,7 +192,7 @@ def litellm_to_openai_response(
 
 def get_llm_config(
     use_lightrag_config: bool = False,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Read LLM config from file.
 
     Args:
@@ -234,12 +236,20 @@ def get_llm_config(
             else:
                 # Use main llm model, but independently apply lightrag-specific overrides
                 llm = dict(llm)
-                # capabilities 透传（plan 2026-12-14 I3）：本分支只覆盖 reasoning_effort/
-                # provider/litellm_kwargs/temperature/read_timeout/max_tokens，不含 capabilities；
-                # 不补则档位写进 lightrag_llm 段后运行时永远读不到（model="" 正是默认配置）。
-                # 独立 model 分支已 llm = lightrag_llm，天然读到自身 caps。
-                if lightrag_llm.get("capabilities"):
-                    llm["capabilities"] = lightrag_llm["capabilities"]
+                # capabilities 继承（plan 2026-12-14 I3 / 终审 F1）：本分支只覆盖
+                # reasoning_effort/provider/litellm_kwargs/temperature/read_timeout/max_tokens，
+                # caps 必须另补——否则档位写进 lightrag_llm 段后运行时永远读不到
+                # （model="" 正是默认配置）。
+                # 必须**按键合并**而非整块替换：档位写入器只写 {mode, model, api_base, probed_at}，
+                # 整块替换会把主段 deny（设置页「探测能力」按 lightrag=False 写入）抹掉 →
+                # temperature 不再被剔除，K3/o1 类模型每次提取 400。合并口径唯一实现见
+                # `niu_api.internal.capabilities_merge`（`compat._inject_persisted_capabilities`
+                # 同源调用，禁两份实现）：deny 取两段并集，其余键 lightrag 段优先。
+                merged_caps = merge_capabilities(
+                    llm.get("capabilities"), lightrag_llm.get("capabilities")
+                )
+                if merged_caps is not None:
+                    llm["capabilities"] = merged_caps
                 user_effort = lightrag_llm.get("reasoning_effort")
                 llm["reasoning_effort"] = user_effort if user_effort else ""
                 if lightrag_llm.get("provider"):
