@@ -133,6 +133,8 @@ def write_response_format_mode(
     *,
     lightrag: bool = True,
     config_path: Path | None = None,
+    expect_model: str | None = None,
+    expect_api_base: str | None = None,
 ) -> bool:
     """探测结论 → user-config.json 对应段 capabilities.response_format_mode（档位唯一写入点）。
 
@@ -141,9 +143,17 @@ def write_response_format_mode(
     deny/input/probed_at）。目标段始终是 `lightrag`（True→lightrag_llm / False→llm）选中的段，
     不随继承漂到另一段。
 
+    串模型守卫（照 `_write_param_deny` R2-B P1-b）：`expect_model`/`expect_api_base` = 本次探测
+    实际连接的 (model, api_base)（调用方=T4 端点从其读到的 `get_llm_config` 结果带进来）。写盘前
+    与文件当前有效值逐条比对，任一不等 ⇒ 不写 + log + False（文件一字不改）。异步流程
+    「读配置→探测（实测 19–214s）→写」之间用户换了模型/网关时，这条守卫挡掉「A 的探测结论绑到 B」
+    ——不传 expect_* 就只剩「有效 model 非空」这一条兜底，绑错仍然会经读侧 model 匹配放行。
+    传 None = 该项不比对。
+
     不写并返回 False 的情况：mode 不在取值域 / 文件缺失或 JSON 损坏 / 顶层或目标段非对象 /
     段内无有效 model（缺模型绑定——档位无从绑定模型，读侧必然判废，照 plan「失败/超时/缺模型绑定
-    一律不写」）。有效 model 计算同 `_write_param_deny`：lightrag_llm.model 空 → 回落主 llm.model。
+    一律不写」）/ expect_* 与文件当前有效值不符。有效 model 计算同 `_write_param_deny`：
+    lightrag_llm.model 空 → 回落主 llm.model。
 
     成功写盘（原子）后：llm.presetId 非空 → 同步命名配置快照；主配置写失败 → 不同步（防分叉）。
     永不抛。
@@ -172,8 +182,21 @@ def write_response_format_mode(
 
     eff_model, eff_api_base = _effective_connection(data, section, lightrag)
     if not eff_model:
-        # 串模型守卫（退化形态）：无有效 model → 档位绑不上模型，写了也永远判废
+        # 缺模型绑定：无有效 model → 档位绑不上模型，写了也永远判废
         logger.info("[rf_mode] %s 段无有效 model，跳过档位写入（缺模型绑定）", section_key)
+        return False
+    # 串模型守卫（R2-B P1-b）：探测期间配置被换（探测 19–214s 的异步窗口）→ 结论不得绑到新模型/新网关
+    if expect_model is not None and eff_model != expect_model:
+        logger.info(
+            "[rf_mode] 配置模型 %r ≠ 探测模型 %r，跳过档位写入（串模型守卫）",
+            eff_model, expect_model,
+        )
+        return False
+    if expect_api_base is not None and eff_api_base != expect_api_base:
+        logger.info(
+            "[rf_mode] 配置网关 %r ≠ 探测网关 %r，跳过档位写入（串网关守卫）",
+            eff_api_base, expect_api_base,
+        )
         return False
 
     caps = section.get("capabilities")

@@ -1,6 +1,7 @@
 """档位写入器/读取器（plan 2026-12-14-save-not-gated-by-probe T1）。
 
-覆盖：capabilities 合并写（deny/input 保留）、串模型守卫（缺绑定/非法档位一律不写）、
+覆盖：capabilities 合并写（deny/input 保留）、串模型守卫（expect_model/expect_api_base 与文件
+当前有效值不符 → 一律不写；缺绑定/非法档位/缺段同族）、
 lightrag_llm.model="" 继承主 model 且写进 lightrag_llm 段、prompt_only 删档位键、
 原子写且不动其它段与命名合集、读侧 (model, api_base) 双绑判废、
 allowed_openai_params 维护（追加/只删 response_format/幂等）、llm_proxy 继承分支透传 capabilities。
@@ -9,8 +10,6 @@ allowed_openai_params 维护（追加/只删 response_format/幂等）、llm_pro
 """
 
 import json
-
-import pytest
 
 from niu_api.internal.response_format_mode_store import (
     read_response_format_mode,
@@ -59,28 +58,98 @@ def test_write_json_schema_keeps_existing_caps_keys(tmp_path):
 
 
 def test_write_skips_when_model_mismatch(tmp_path):
-    """串模型守卫：段内无有效 model（lightrag_llm.model="" 且主 llm.model=""）→ 档位无从绑定
-    模型、读侧永远判废 ⇒ 一律不写：返回 False，文件一字不动（连 capabilities 都不新建）。
+    """真·串模型守卫（fix1）：探测跑在 (model-a, gw-a)，写盘时文件已是 (model-b, gw-b)——
+    异步窗口（读配置→探测 19–214s→写）内用户换了模型/网关 ⇒ A 的结论不得绑到新配置：
+    False + 文件一字不动（既不写档位，也不新建 capabilities / allowed_openai_params）。
 
-    同族守卫：非法档位名（探测永远不会产出的 mode）同样 False + 不动文件。
+    同族守卫一并钉：缺模型绑定（两段 model 都空）、非法档位名、目标段缺失 → 同样 False + 不动文件。
     """
     original = {
-        "llm": {"model": "", "apiBase": "https://gw/v1"},
+        "llm": {"model": "model-b", "apiBase": "https://gw-b/v1"},
         "lightrag_llm": {"model": "", "apiBase": ""},
     }
     path = _cfg(tmp_path, original)
 
-    assert write_response_format_mode("json_schema", lightrag=True, config_path=path) is False
-    assert _read(path) == original, "缺模型绑定时不得写盘（含 allowed_openai_params）"
+    # 探测 A、配置已是 B（lightrag.model="" → 有效值经继承仍是 B）→ 不写
+    assert write_response_format_mode(
+        "json_schema", lightrag=True, config_path=path,
+        expect_model="model-a", expect_api_base="https://gw-a/v1",
+    ) is False
+    assert _read(path) == original, "串模型守卫触发时不得写盘"
 
-    _cfg(tmp_path, original)
-    assert write_response_format_mode("json_repair", lightrag=True, config_path=path) is False
+    # 只换网关也不符（model 对、api_base 不对）
+    assert write_response_format_mode(
+        "json_schema", lightrag=True, config_path=path,
+        expect_model="model-b", expect_api_base="https://gw-a/v1",
+    ) is False
     assert _read(path) == original
+
+    # 只换模型也不符（api_base 对、model 不对）
+    assert write_response_format_mode(
+        "json_schema", lightrag=True, config_path=path,
+        expect_model="model-a", expect_api_base="https://gw-b/v1",
+    ) is False
+    assert _read(path) == original
+
+    # 缺模型绑定（无 expect 时的兜底形态）：两段 model 皆空 → 档位无从绑定 → False + 不动文件
+    no_model = {
+        "llm": {"model": "", "apiBase": "https://gw/v1"},
+        "lightrag_llm": {"model": "", "apiBase": ""},
+    }
+    _cfg(tmp_path, no_model)
+    assert write_response_format_mode(
+        "json_schema", lightrag=True, config_path=path, expect_model="model-a"
+    ) is False
+    assert _read(path) == no_model
+
+    # 非法档位名（探测永远不会产出）→ False + 不动文件
+    assert write_response_format_mode("json_repair", lightrag=True, config_path=path) is False
+    assert _read(path) == no_model
 
     # 目标段缺失（lightrag_llm 段不存在）→ 不新建段壳
     _cfg(tmp_path, {"llm": {"model": "m1", "apiBase": "https://gw/v1"}})
     assert write_response_format_mode("json_schema", lightrag=True, config_path=path) is False
     assert "lightrag_llm" not in _read(path)
+
+
+def test_write_proceeds_when_expect_matches_config(tmp_path):
+    """expect_* 与文件当前有效 (model, api_base) 一致 ⇒ 正常写入：继承形态（lightrag 段留空 →
+    继承主 llm 段）与独立 model 形态（比对段自身 model/apiBase）都要能写进去。"""
+    path = _cfg(tmp_path, {
+        "llm": {"model": "main-m", "apiBase": "https://main/v1"},
+        "lightrag_llm": {"model": "", "apiBase": ""},
+    })
+
+    assert write_response_format_mode(
+        "json_schema", lightrag=True, config_path=path,
+        expect_model="main-m", expect_api_base="https://main/v1",
+    ) is True
+
+    data = _read(path)
+    caps = data["lightrag_llm"]["capabilities"]
+    assert caps["response_format_mode"] == "json_schema"
+    assert caps["model"] == "main-m" and caps["api_base"] == "https://main/v1"
+    assert data["lightrag_llm"]["litellm_kwargs"]["allowed_openai_params"] == ["response_format"]
+    assert "capabilities" not in data["llm"]
+
+    # 独立 model 段：expect 带段自身的 model/apiBase（不是主段的），一致即写
+    _cfg(tmp_path, {
+        "llm": {"model": "main-m", "apiBase": "https://main/v1"},
+        "lightrag_llm": {"model": "own-m", "apiBase": "https://own/v1"},
+    })
+    assert write_response_format_mode(
+        "json_object", lightrag=True, config_path=path,
+        expect_model="own-m", expect_api_base="https://own/v1",
+    ) is True
+    data = _read(path)
+    assert data["lightrag_llm"]["capabilities"]["model"] == "own-m"
+    assert data["lightrag_llm"]["capabilities"]["api_base"] == "https://own/v1"
+    assert data["lightrag_llm"]["capabilities"]["response_format_mode"] == "json_object"
+    assert read_response_format_mode(
+        data["lightrag_llm"]["capabilities"], "own-m", "https://own/v1"
+    ) == "json_object"
+    assert "capabilities" not in data["llm"]
+    assert "litellm_kwargs" not in data["llm"], "另一段不得被顺手写出 kwargs"
 
 
 def test_write_lightrag_inherits_main_model(tmp_path):
