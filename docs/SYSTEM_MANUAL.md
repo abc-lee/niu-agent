@@ -935,11 +935,11 @@ LLM 配置由两个文件组成：`~/.niu/config/user-config.json`（**主**，�
 
 ### 格式化输出档位（capabilities.response_format_mode）
 
-LightRAG 的 keyword_extraction 依赖 `response_format`。设置页保存**成功之后**，主进程 fire-and-forget 调 `POST /api/probe-response-format-bg`，后端读**已保存的有效配置**（`get_llm_config(use_lightrag_config=True)`——lightrag 继承与独立入库模型都由它处理）做一次有界探测：合作式两档递进（`json_schema` strict → `json_object`），每档采样 2 次、单次 `max_tokens=1024`、整次墙钟预算 20 秒、探测期零重试（不 sleep 重发、不并发第二条请求）。
+LightRAG 的 keyword_extraction 依赖 `response_format`。设置页保存**成功之后**，主进程 fire-and-forget 调 `POST /api/probe-response-format-bg`，后端读**已保存的有效配置**（`get_llm_config(use_lightrag_config=True)`——lightrag 继承与独立入库模型都由它处理）做一次有界探测：合作式两档递进（`json_schema` strict → `json_object`），每档采样 2 次（**2 次全过才算该档支持**，防单次侥幸命中造成假阳性）、单次 `max_tokens=1024`、整次墙钟预算 20 秒、探测期零重试（不 sleep 重发、不并发第二条请求）。
 
 - **保存不被探测阻断**：设置页保存的唯一门是连通性测试（`hi`，生产同参）——探测端点不可达、超时、失败一律静默，配置已落盘、不回滚、不向用户报错。
 - **档位只存 `capabilities`**：只有判出 `json_schema` / `json_object` 才写 `lightrag_llm.capabilities.response_format_mode`（原子写 + 该段 `model`/`api_base`/`probed_at` 同写 + 命名配置快照同步）。判不出可发送档位（含降级链落到 prompt_only）、超时与异常**一律不写**——既有档位原样保留，一次瞬时失败不会清掉已验证档位。
-- **model + api_base 双绑生效**：运行时 `_resolve_response_format` 只读 `capabilities.response_format_mode`，并与当前有效 `model`/`api_base` 逐条核对，任一变化即判废 → 回落 `prompt_only`（提示词要求 JSON + `json_repair` 客户端容错）。换模型/换网关即自动失效，无需手工清理。
+- **model + api_base 双绑生效**：运行时 `_resolve_response_format` 只读 `capabilities.response_format_mode`，并与当前有效 `model`/`api_base` 逐条核对，任一变化即判废 → 回落 `prompt_only`（提示词要求 JSON + `json_repair` 客户端容错）。换模型/换网关即自动失效，无需手工清理。**顺序澄清**：绑定仍匹配时旧档位**照常使用**（"不清旧档位"不等于运行时跳过它），只有 provider 真的对带 `response_format` 的请求返回 400，`lightrag_manager` 才降级重试 prompt-only。
 - **串模型守卫**：探测起点记下 `(model, api_base)`，写盘前与文件当前有效值再比对；单次探测实测可达数十秒，期间用户换模型/网关则不写（A 模型的结论不绑到 B 配置）。
 - **旧字段已不生效**：手动改 `litellm_kwargs.response_format_mode` 不再影响出站请求——该键只在 `_llm_model_func` 读取层被 `_strip_response_format_mode` 剔除，防止作为项目自定义字段透传给 provider；`litellm_kwargs.allowed_openai_params` 由写入器随档位维护。
 - **慢模型**：20 秒预算内通常测不出档位 → 保持既有档位（从未探测过即 `prompt_only`），入库照常走 prompt-only 兜底；模型变快后重新保存一次即可升档。

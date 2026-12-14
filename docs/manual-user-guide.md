@@ -171,7 +171,7 @@ LLM 配置由两个文件组成：
 - `model_rejected`：LiteLLM 抛 `BadRequestError`/`UnsupportedParamsError`（模型/网关 4xx 拒绝，如豆包 Coding Plan）
 - `gateway_blocked`：网关返回 200 但响应非合法 JSON（网关接受参数但模型输出漂移，如 GLM xopglm5）
 
-**数值口径**：每档采样 **2 次**，两次全过才升档，任何一次失败立即降级——吸收网关瞬时限流/网络抖动；单次请求 `max_tokens=1024`（只要一条短 JSON，不被思考链吃光预算）、`read_timeout` 10 秒；整次探测墙钟预算 **20 秒**，到点立即以超时收尾（不判定、不写档位）；**探测期零内部重试**——限流、超时都只算该次采样失败，不 sleep 重发、不并发出第二条请求。
+**数值口径**：每档采样 **2 次**，两次全部通过才算该档支持，任何一次失败立即降级——防单次侥幸命中（网关偶发执行 schema）造成的假阳性；单次请求 `max_tokens=1024`（只要一条短 JSON，不被思考链吃光预算）、`read_timeout` 10 秒；整次探测墙钟预算 **20 秒**，到点立即以超时收尾（不判定、不写档位）；**探测期零内部重试**——限流、超时都只算该次采样失败，不 sleep 重发、不并发出第二条请求。
 
 **合作式提示词**：提示词与 schema 同向要求，不做反向鉴别。探测提示词直接要求
 `Return a JSON object with exactly one field: {"verdict":"SCHEMA_ENFORCED"}`，Tier 1 的
@@ -179,9 +179,9 @@ schema 要求的也正是这个对象（`required: ["verdict"]` + `enum: ["SCHEM
 `additionalProperties: false`）。判定：响应是合法 JSON 且 `verdict` 精确等于
 `SCHEMA_ENFORCED` → 该档 supported；拿不到合法 JSON 或 `verdict` 不符 → `gateway_blocked`
 → 降级测下一档。Tier 2（`json_object`）的判据更宽：只要响应是合法 JSON 对象即 supported，
-`verdict` 只作诊断记录，不参与判定。现行设计是合作式（提示词与 schema 要求一致）；旧设计反其道行之、用与 schema
+`verdict` 不参与 Tier 2 判定。现行设计是合作式（提示词与 schema 要求一致）；旧设计反其道行之、用与 schema
 矛盾的提示词做反向鉴别，代价是 flaky 网关下同一请求时胜时败、只能多采样投票，慢厂商单次采样
-19–214s、整条链路无界。改合作式后一次即过、预算有界。
+19–214s、整条链路无界。改合作式后判定稳定、预算有界（每档仍需 2 次采样全过才判支持）。
 
 > 已知边界：网关静默忽略 `response_format`、但模型自己按提示词乖乖输出了合法 JSON 时，该档会被判
 > supported（合作式的固有代价）。方向是安全的——判 supported 只是让这次探测升档成功，判不出则维持
@@ -212,7 +212,7 @@ schema 要求的也正是这个对象（`required: ["verdict"]` + `enum: ["SCHEM
 - 探测固定 20 秒预算，慢模型/思考链模型通常测不出档位 → 保持既有档位（从未探测过即 `prompt_only`），入库照常工作（走 Tier 3 兜底）；等该模型响应变快后重新保存一次即可升档。
 - 探测独立于启动时的 LLM 连通性测试（启动探测只发 `hi` 判连通，两套判定互不复用），不影响启动速度。
 
-> **重要**：LightRAG 的 keyword_extraction 依赖 `response_format`，必须使用标准端点。如果误用 Coding Plan 端点，后台探测判不出可发送档位（不写档位、也不清旧档位），运行时 LightRAG 直接走 prompt-only 路径（不再每次发无效请求触发 400 后 fallback）。详见上方"格式化输出（response_format）能力自动探测"小节。
+> **重要**：LightRAG 的 keyword_extraction 依赖 `response_format`，必须使用标准端点。如果误用 Coding Plan 端点，后台探测判不出可发送档位（不写档位、也不清旧档位）——档位缺失或与当前 `model`+`api_base` 不匹配时，运行时不再发送该档，直接按 prompt-only 发（提示词要求 JSON + `json_repair` 容错）；若 provider 仍对带 `response_format` 的请求返回 400，运行时会自动降级为 prompt-only 重试。详见上方"格式化输出（response_format）能力自动探测"小节。
 
 **火山方舟深度思考模型 + 工具调用配置**（重要）：
 
@@ -372,7 +372,7 @@ LightRAG 入库（实体提取、关系构建）使用与主 Agent 独立的 LLM
 }
 ```
 
-> **注意**：LightRAG 必须使用标准端点（apiBase 含 /api/v3），不能用 Coding Plan 端点（/api/coding/v3），因为 Coding Plan 网关 400 拒绝 response_format。保存后的后台探测判不出可发送档位时**不写档位、也不清旧档位**，运行时走 prompt-only 路径（提示词要求 JSON + `json_repair` 容错）——豆包 Coding Plan 就是这种场景（保存本身照常成功，探测不参与判定）。model 必须用标准端点的全名格式（带日期后缀）。
+> **注意**：LightRAG 必须使用标准端点（apiBase 含 /api/v3），不能用 Coding Plan 端点（/api/coding/v3），因为 Coding Plan 网关 400 拒绝 response_format。保存后的后台探测判不出可发送档位时**不写档位、也不清旧档位**——顺序是：旧档位若仍与当前 `model`+`api_base` 匹配，运行时会**照常使用**它，只有 provider 真的返回 400 才降级为 prompt-only 重试；档位缺失或已判废时直接按 prompt-only 发（提示词要求 JSON + `json_repair` 容错）。豆包 Coding Plan 就是这种场景（保存本身照常成功，探测不参与判定）。model 必须用标准端点的全名格式（带日期后缀）。
 > **LiteLLM 路由**：`provider: "volcengine"` 让 LiteLLM 走 VolcEngine 适配器。`litellm_kwargs` 中的 `thinking: {"type": "disabled"}` 关闭思考链（火山要求使用 response_format 时必须关闭），`allowed_openai_params: ["response_format"]` 让 VolcEngine 适配器透传 response_format 参数。
 
 场景二：主 Agent 和 LightRAG 用同一模型，独立控制思考深度（零配置即生效）：
