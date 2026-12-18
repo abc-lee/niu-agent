@@ -158,8 +158,9 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_niu_config(tmp_path, monkeypatch):
-    """niu_api.config.CONFIG_PATH 全局重定向到 tmp 副本——防止任何测试经
+def _isolate_niu_config(tmp_path_factory, monkeypatch):
+    """niu_api.config.CONFIG_PATH 全局重定向到独立临时目录副本（不写进用例的
+    tmp_path，避免把「干净目录」类测试的子目录/文件列表弄脏）——防止任何测试经
     llama_config 的「缺段补写」（_materialize_default_section）把缺省段写进
     用户真实 user-config.json（与 _isolate_md_mirror 同范式）。
     真实文件存在 ⇒ 拷贝内容过去（读取看到真实内容）；不存在 ⇒ 指向同样不
@@ -173,14 +174,15 @@ def _isolate_niu_config(tmp_path, monkeypatch):
     from niu_api.internal import embedding_artifacts
     from niu_api.internal import llama_config
 
+    base = tmp_path_factory.mktemp("niu-isolation")
     real = Path(cfg_mod.CONFIG_PATH)
-    fake = tmp_path / "isolated-niu" / "config" / "user-config.json"
+    fake = base / "isolated-niu" / "config" / "user-config.json"
     fake.parent.mkdir(parents=True, exist_ok=True)
     if real.exists():
         fake.write_bytes(real.read_bytes())
     # 真实缺失 ⇒ fake 也不存在 ⇒ 保留「缺失」语义
 
-    monkeypatch.setenv("HOME", str(tmp_path / "isolated-home"))
+    monkeypatch.setenv("HOME", str(base / "isolated-home"))
     monkeypatch.setattr(cfg_mod, "CONFIG_PATH", str(fake))
 
     # 全仓 grep 唯一在顶层 `from niu_api.config import CONFIG_PATH` 的模块

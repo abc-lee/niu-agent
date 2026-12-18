@@ -638,14 +638,11 @@ class TestGrepSearch:
 
     def test_all_read_failures_do_not_report_no_match(self, tmp_path):
         """When every file fails to read, report the failure instead of 'No matches'."""
-        # 独立子目录：避让 conftest autouse fixture 在 tmp_path 根写入的隔离配置文件
-        search_dir = tmp_path / "search"
-        search_dir.mkdir()
-        locked = search_dir / "locked.txt"
+        locked = tmp_path / "locked.txt"
         locked.write_text("secret data\n", encoding="utf-8")
         os.chmod(locked, 0)  # no read permission -> OSError on open
 
-        result = grep_search("zzzznonexistent", str(search_dir))
+        result = grep_search("zzzznonexistent", str(tmp_path))
 
         # All-failed branch: explicit failure, no misleading "No matches"
         assert "读取失败" in result
