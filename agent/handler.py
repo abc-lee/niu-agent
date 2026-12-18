@@ -258,7 +258,7 @@ def grep_search(pattern: str, path: str = ".", include: str = "") -> str:
 
     searched_count = 0
     failed_files = []
-    for filepath in files[:200]:
+    for filepath in files:
         searched_count += 1
         try:
             with open(filepath, encoding="utf-8", errors="replace") as f:

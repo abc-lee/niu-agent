@@ -13,6 +13,7 @@ Testing the new function signatures and behaviors:
 # Import: use new names only
 # ---------------------------------------------------------------------------
 
+import glob
 import os
 
 from agent.handler import edit_file, grep_search, read_file, write_file
@@ -637,11 +638,14 @@ class TestGrepSearch:
 
     def test_all_read_failures_do_not_report_no_match(self, tmp_path):
         """When every file fails to read, report the failure instead of 'No matches'."""
-        locked = tmp_path / "locked.txt"
+        # 独立子目录：避让 conftest autouse fixture 在 tmp_path 根写入的隔离配置文件
+        search_dir = tmp_path / "search"
+        search_dir.mkdir()
+        locked = search_dir / "locked.txt"
         locked.write_text("secret data\n", encoding="utf-8")
         os.chmod(locked, 0)  # no read permission -> OSError on open
 
-        result = grep_search("zzzznonexistent", str(tmp_path))
+        result = grep_search("zzzznonexistent", str(search_dir))
 
         # All-failed branch: explicit failure, no misleading "No matches"
         assert "读取失败" in result
@@ -682,3 +686,32 @@ class TestGrepSearch:
         """Searching in a nonexistent path returns an error message."""
         result = grep_search("test", "/nonexistent/path/that/does/not/exist")
         assert "does not exist" in result.lower() or "error" in result.lower()
+
+    def test_grep_searches_beyond_200_files(self, tmp_path, monkeypatch):
+        """Files past the 200th in glob order are still searched."""
+        paths = []
+        for i in range(250):
+            f = tmp_path / f"file_{i:03d}.txt"
+            f.write_text("TARGET\n" if i == 249 else "", encoding="utf-8")
+            paths.append(str(f))
+
+        monkeypatch.setattr(glob, "glob", lambda *args, **kwargs: paths)
+
+        result = grep_search("TARGET", str(tmp_path))
+
+        assert "file_249.txt" in result
+        assert "TARGET" in result
+
+    def test_grep_no_match_reports_all_files_searched(self, tmp_path, monkeypatch):
+        """The 'searched N files' note counts every file, not just the first 200."""
+        paths = []
+        for i in range(250):
+            f = tmp_path / f"file_{i:03d}.txt"
+            f.write_text("nothing relevant here\n", encoding="utf-8")
+            paths.append(str(f))
+
+        monkeypatch.setattr(glob, "glob", lambda *args, **kwargs: paths)
+
+        result = grep_search("zzzznonexistent", str(tmp_path))
+
+        assert "searched 250 files" in result
