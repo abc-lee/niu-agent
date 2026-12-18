@@ -67,10 +67,10 @@ def _run_job(monkeypatch, tmp_path, subagent_result, task=None):
 
 def _program_created(tmp_path):
     """tmp_path 下只留程序侧写入——conftest 的全局隔离夹具（_isolate_niu_config /
-    _isolate_import_time_niu_paths，d565f3d7 2026-10-15 起）预先建 tmp_path/isolated-niu、
-    tmp_path/.niu 并把日志/镜像/F1 也指向 tmp_path/isolated*，故旧断言
-    `list(tmp_path.iterdir()) == []` 自那以后恒假（与落款水位语义无关，属测试债）。
-    夹具产物一律以 `isolated` 前缀或 `.niu` 命名，除此之外的任何条目才是程序侧越界写入。"""
+    _isolate_import_time_niu_paths）中，前者已把配置与 HOME 隔离到独立临时目录
+    （bda172ae 起不再写 tmp_path），后者仍在 tmp_path 下预建 `.niu/` 并把日志/镜像/F1
+    指向其中，故旧断言 `list(tmp_path.iterdir()) == []` 恒假（属测试债）。
+    过滤保留 `isolated` 前缀为历史兼容；除此之外的条目才是程序侧越界写入。"""
     return sorted(p.name for p in tmp_path.iterdir()
                   if not p.name.startswith("isolated") and p.name != ".niu")
 
